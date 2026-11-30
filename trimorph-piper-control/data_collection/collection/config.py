@@ -76,6 +76,13 @@ DEFAULT_GRAV_COMP_CALIB = (
 KINESTHETIC_HAND_CONFIG = Path("config/xl330_new_hand_transparent.yaml")
 KINESTHETIC_HAND_PORT = "/dev/ttyUSB0"
 KINESTHETIC_HAND_OPERATING_MODE = 3
+# Kinesthetic routine pedal (collection/hand_routine.py): tap = hold the saved finger
+# pose with hand torque on, tap again = torque off; hold = save the current pose.
+DEFAULT_HAND_ROUTINE_KEY = "a"
+DEFAULT_HAND_ROUTINE_FILE = Path(__file__).resolve().parents[2] / "output" / "hand_routine_pose.json"
+DEFAULT_HAND_ROUTINE_SAVE_HOLD_S = 2.0
+# Only these motors get torque during a hold: middle (7 PIP, 8 MCP, 9 ABAD) and ring (10-12).
+DEFAULT_HAND_ROUTINE_MOTOR_IDS = (7, 8, 9, 10, 11, 12)
 # Defaults applied only to --dagger kinesthetic rollouts; CLI overrides win.
 DAGGER_ALLOW_UNDERPOWERED = True
 DAGGER_GRAVITY_FORCE = True
@@ -92,6 +99,20 @@ DAGGER_GRAVITY_FORCE = True
 # data_trimorph_unscrew_cap_0 (Vicon poses, one start group), median flange
 # (229, -249, 130) mm, mean Euler xyz (163, -1, 84) deg; starts spread ~20 mm / ~6 deg.
 PIPER_START_JOINTS_DEG = {
+    # data_trimorph_multiobject8: mean first synchronized Piper EEF pose of all
+    # 149 episodes, equal weights; SO(3) orientation mean. XYZ mm
+    # (85.251423, 3.499960, 275.492710); Euler xyz deg (115.937128, 68.656614,
+    # 116.487452). SDK MDH IK seeded from mean recorded joints; joint/wrist
+    # margins checked. Near-singular Jacobian sigma=0.000711 (replay min=0.005).
+    "home_multiobject8": (-2.310846, 19.405292, -17.792634, 19.343969, 13.300406, -0.207002),
+    # Previous arm pose captured receive-only on can0, 2026-11-29 14:15:32 PST.
+    # Median of 301 fresh snapshots over 1.5 s; all six joints stationary.
+    # "home_dagger_unscrew": (33.955, 78.267, -53.385, 97.670, -15.551, -73.680),
+    # data_trimorph_unscrew_cap_pick_place: mean first synchronized flange pose
+    # of all 151 episodes (000000..000150), equal weights; SO(3) orientation mean.
+    # XYZ (240.421, 110.691, 325.308) mm; Euler xyz (126.509, 64.555, 141.615) deg.
+    # SDK MDH IK seeded from mean recorded joints, checked with replay limits.
+    "home_dagger_unscrew": (28.115266, 68.243464, -46.538971, 80.565983, -10.052048, -56.844093),
     # data_trimorph_cocovita_palm: first piper.csv joint sample of episode_000147
     # (2026-11-26 03:03:39 UTC, training split), the start closest on average to
     # the 150 trained episodes' start flange poses (mean 38 mm / 10 deg; starts
@@ -158,6 +179,20 @@ PIPER_START_JOINTS_DEG = {
 }
 # Median first processed_encoder_t row (motors 0..12, leader radians) of the same episodes.
 HAND_START_POSITIONS_RAD = {
+    # Mean first synchronized hand sample of the same 149 multiobject8 episodes,
+    # motors 0..12, radians; converted to current xl330_new_hand_transparent.yaml.
+    # Motor 0 offset changed 5.406 -> 4.476835554808013: recorded mean -0.983708
+    # becomes -0.054544 rad. Motors 4/7 clipped to zero (means +0.005848/+0.022865).
+    "home_multiobject8": (-0.054544, -0.057006, -3.608688, -7.794011, 0.0,
+                          -0.488479, 0.032464, 0.0, -0.324374, 0.028260,
+                          -0.006085, -0.104211, 1.701315),
+    # Mean first synchronized hand sample of 151 data_trimorph_unscrew_cap_pick_place
+    # episodes, equal weights; calibrated radians, motors 0..12.
+    # Recorded offsets/signs match xl330_new_hand_transparent.yaml. Motors 0/7
+    # clipped to its upper limit of zero (means +3.664632/+0.021568 rad).
+    "home_dagger_unscrew": (-0.02, 0.299962, -3.318300, -7.704418, -0.073965,
+                            -0.545063, 0.068170, 0.0, -0.232943, 0.009031,
+                            -0.014171, -0.192785, 1.659936),
     # Median first processed_encoder_t row of the 150 trained
     # data_trimorph_cocovita_palm episodes; xl330_new_hand_transparent.yaml.
     # Motors 0/4/7/10 clipped to the YAML upper limit of zero (<=0.023 rad change).
@@ -323,6 +358,11 @@ class HandOnlyCollectionConfig(HandRuntimeConfig):
     grav_comp_passive_j5_j6: bool = False
     # Leader hand operating mode while it is read torque-off; None leaves it unchanged.
     hand_operating_mode: int | None = None
+    # Routine pedal key code (needs hand_operating_mode); None: every pedal controls episodes.
+    hand_routine_key_code: int | None = None
+    hand_routine_file: Path = DEFAULT_HAND_ROUTINE_FILE
+    hand_routine_save_hold_s: float = DEFAULT_HAND_ROUTINE_SAVE_HOLD_S
+    hand_routine_motor_ids: tuple[int, ...] = DEFAULT_HAND_ROUTINE_MOTOR_IDS
     use_quest: bool = False
     use_mocap: bool = False
     mocap_topics: tuple[str, ...] = ()

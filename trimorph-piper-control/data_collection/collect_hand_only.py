@@ -35,6 +35,10 @@ from data_collection.collection.config import (
     KINESTHETIC_HAND_CONFIG,
     KINESTHETIC_HAND_OPERATING_MODE,
     KINESTHETIC_HAND_PORT,
+    DEFAULT_HAND_ROUTINE_FILE,
+    DEFAULT_HAND_ROUTINE_KEY,
+    DEFAULT_HAND_ROUTINE_MOTOR_IDS,
+    DEFAULT_HAND_ROUTINE_SAVE_HOLD_S,
     DEFAULT_TEACHER_MODE_POLL_HZ,
     DEFAULT_HAND_CONFIG,
     DEFAULT_HAND_PORT,
@@ -67,6 +71,7 @@ from data_collection.collection.mocap_worker import run_mocap_worker
 from data_collection.collection.shared_state import SharedState
 from data_collection.collection.tactile_worker import run_tactile_worker
 from data_collection.collection.utils import WorkerError, import_cv2, worker_wrapper
+from data_collection.collection.hand_routine import HandRoutinePedal
 from scripts.piper_api.foot_pedal import FootPedalTrigger
 
 
@@ -397,6 +402,42 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--hand-routine-key",
+        default=DEFAULT_HAND_ROUTINE_KEY,
+        help=(
+            "with --arm-mode gravity-comp, the pedal key of the finger routine "
+            "(data_collection/collection/hand_routine.py): tap = hold the saved finger "
+            "pose with hand torque on, tap again = torque off, hold = save the current "
+            "finger pose. Every other pedal controls episodes (default: %(default)s)"
+        ),
+    )
+    parser.add_argument(
+        "--hand-routine-motors",
+        nargs="+",
+        type=int,
+        default=list(DEFAULT_HAND_ROUTINE_MOTOR_IDS),
+        metavar="MOTOR_ID",
+        help="motors that get torque during a routine hold; the rest stay limp "
+             "(default: middle and ring, %(default)s)",
+    )
+    parser.add_argument(
+        "--no-hand-routine",
+        action="store_true",
+        help="no finger routine: every pedal controls episodes, as without gravity-comp",
+    )
+    parser.add_argument(
+        "--hand-routine-file",
+        type=Path,
+        default=DEFAULT_HAND_ROUTINE_FILE,
+        help="the saved routine finger pose (default: output/hand_routine_pose.json)",
+    )
+    parser.add_argument(
+        "--hand-routine-save-hold-s",
+        type=float,
+        default=DEFAULT_HAND_ROUTINE_SAVE_HOLD_S,
+        help="seconds to hold the routine pedal to save the current finger pose (default: %(default)s)",
+    )
+    parser.add_argument(
         "--warmup-time",
         type=float,
         default=DEFAULT_WARMUP_TIME_S,
@@ -522,6 +563,20 @@ def parse_args() -> argparse.Namespace:
         args.piper_joint_level = True
     if args.episode_time is not None:
         args.use_foot_pedal = False
+    args.hand_routine_key_code = None
+    if (args.arm_mode == ARM_MODE_GRAVITY_COMP and args.use_foot_pedal
+            and args.mode == DATA_COLLECTION_MODE and not args.no_hand_routine):
+        from scripts.piper_api.foot_pedal import key_code
+
+        try:
+            args.hand_routine_key_code = key_code(args.hand_routine_key)
+        except ValueError as exc:
+            parser.error(f"--hand-routine-key: {exc}")
+        if not (math.isfinite(args.hand_routine_save_hold_s) and args.hand_routine_save_hold_s > 0):
+            parser.error("--hand-routine-save-hold-s must be finite and greater than 0")
+        outside = sorted(set(args.hand_routine_motors) - set(args.active_motors))
+        if outside:
+            parser.error(f"--hand-routine-motors {outside} are not active motors")
     return args
 
 
@@ -651,19 +706,29 @@ class FootPedalCollectionController:
     pedal: FootPedalTrigger
     pending_start_deadline: float | None = None
     recording_pedal_down: bool = False
+    # Kinesthetic finger routine: takes its key's presses; the rest control episodes.
+    routine: HandRoutinePedal | None = None
+    episode_code: int | None = None  # the key whose hold is timed while recording
 
     def poll(self) -> None:
         """Handle pedal start, save on release, and discard after a long hold."""
 
-        pedal_pressed = bool(self.pedal.poll())
+        presses = self.pedal.poll()
+        if self.routine is not None:
+            presses = self.routine.episode_presses(presses)
+        pedal_pressed = bool(presses)
         if self.recorder.is_recording():
-            hold_s = self.pedal.current_hold_s()
             if pedal_pressed and not self.recording_pedal_down:
                 self.recording_pedal_down = True
+                self.episode_code = getattr(presses[0], "code", None)
                 print(
                     "Pedal held. Release to save; "
                     f"hold {self.config.hold_delete_s:g}s to delete."
                 )
+            if self.routine is None:
+                hold_s = self.pedal.current_hold_s()
+            else:  # time the episode pedal alone, not the routine pedal
+                hold_s = self.pedal.held_s(self.episode_code)
             if self.recording_pedal_down:
                 if hold_s is not None and hold_s >= self.config.hold_delete_s:
                     self.recording_pedal_down = False
@@ -918,14 +983,29 @@ def run_hand_only(config: HandOnlyCollectionConfig) -> int:
         )
 
     if config.use_foot_pedal and config.mode == DATA_COLLECTION_MODE:
-        pedal = FootPedalTrigger(
-            config.foot_pedal_device,
-            key_code=config.foot_pedal_key_code,
-            debounce_s=config.foot_pedal_debounce_s,
-        )
+        routine = None
+        if config.hand_routine_key_code is not None:
+            # Every key, no trigger debounce: HandRoutinePedal debounces the routine
+            # and episode keys separately, so a tap of one never drops the other.
+            pedal = FootPedalTrigger(config.foot_pedal_device, debounce_s=0.0)
+            # Loads the saved pose: a bad file fails before any worker starts.
+            routine = HandRoutinePedal(
+                pedal, shared, config.hand_routine_key_code, config.hand_routine_file,
+                config.active_motors, save_hold_s=config.hand_routine_save_hold_s,
+                debounce_s=config.foot_pedal_debounce_s, episode_code=config.foot_pedal_key_code,
+                hand_config=config.hand_config, hold_motor_ids=config.hand_routine_motor_ids,
+            )
+        else:
+            pedal = FootPedalTrigger(
+                config.foot_pedal_device,
+                key_code=config.foot_pedal_key_code,
+                debounce_s=config.foot_pedal_debounce_s,
+            )
         pedal.start()
         print(f"Foot pedal input: {pedal.active_device}")
-        pedal_controller = FootPedalCollectionController(config, recorder, pedal)
+        if routine is not None:
+            print(f"Foot pedals: {routine.describe()}")
+        pedal_controller = FootPedalCollectionController(config, recorder, pedal, routine=routine)
 
     try:
         threads = initialize_worker(config, shared, recorder, errors)
@@ -1123,6 +1203,10 @@ def main() -> int:
             if args.arm_mode == ARM_MODE_GRAVITY_COMP
             else None
         ),
+        hand_routine_key_code=getattr(args, "hand_routine_key_code", None),
+        hand_routine_file=args.hand_routine_file.expanduser(),
+        hand_routine_save_hold_s=args.hand_routine_save_hold_s,
+        hand_routine_motor_ids=tuple(dict.fromkeys(args.hand_routine_motors)),
         use_quest=args.use_quest,
         use_mocap=args.use_mocap,
         mocap_topics=tuple(args.mocap_topics),

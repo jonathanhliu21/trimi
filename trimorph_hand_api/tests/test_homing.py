@@ -190,3 +190,26 @@ def test_homing_configuration_validates_table_size_and_direction() -> None:
         HandConfig.xl330_m077(
             thumb_homing_table=tuple(duplicate_name)
         ).validate()
+
+
+@pytest.mark.parametrize("force_save", [False, True])
+def test_force_save_keeps_offsets_when_zero_move_times_out(force_save, monkeypatch) -> None:
+    hand = MidasHand(HandConfig.xl330_m077(), autoconnect=False)
+    saved = []
+
+    def timeout(*args, **kwargs):
+        raise TimeoutError("Homed motors did not reach software zero within 12.00s")
+
+    monkeypatch.setattr(homing, "_move_homed_motors_to_zero", timeout)
+    monkeypatch.setattr(homing.time, "sleep", lambda s: None)
+    monkeypatch.setattr(HandConfig, "save_merged_offsets", lambda self, indices: saved.append(list(indices)))
+    offsets = [0.5] * len(hand.motor_ids)
+
+    if not force_save:
+        with pytest.raises(TimeoutError):
+            homing._finish_homing(hand, offsets, [0, 1], "thumb", save=True)
+        assert saved == []
+    else:
+        result = homing._finish_homing(hand, offsets, [0, 1], "thumb", save=True, force_save=True)
+        assert saved == [[0, 1]]
+        assert tuple(result.home_offsets) == tuple(offsets)

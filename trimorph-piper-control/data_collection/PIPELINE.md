@@ -117,6 +117,25 @@ opens with drag mode on the left and collection on the right; the collector
 waits for drag mode's "assist at target" message. Complete the support/arming
 ritual in the drag pane. Switch panes with Ctrl-b then an arrow key.
 The default uses the foot pedal for episodes and keeps the camera on.
+Pedal a is the finger routine; b and c (any other pedal) control episodes as
+in the episode-control table below:
+
+| Pedal a | Result |
+| --- | --- |
+| tap | torque on for the middle and ring fingers (motors 7-12): they move to the saved routine pose (3 rad/s profile) and hold there; thumb and index stay limp |
+| tap again | torque off for those motors: they backdrive again |
+| hold 2 s | the current finger pose is saved as the routine pose; the fingers do not move |
+
+Shape the fingers by hand and hold pedal a to save the pose, which is kept
+in `output/hand_routine_pose.json` (`--hand-routine-file`) for later sessions.
+A tap acts on release. Recording continues during a hold, and each episode's
+`metadata.json` lists the holds and releases under `trimorph.hand_routine`.
+The hold is position control in mode 3 with no current cap, so save the pose
+at the contact, not through the object. A pose saved under other home offsets
+(the hand was re-homed) is ignored with a warning until a new one is saved.
+`--no-hand-routine` makes every pedal an episode pedal again;
+`--hand-routine-key` picks another key and `--hand-routine-motors` the held motors. The routine exists only with
+`--arm-mode gravity-comp` (not for the worn glove).
 `--episode-s 30` instead records one timed episode; `--no-camera` is for bench
 work only. `--dry-run` prints commands; `--preflight-only` runs the checks
 without starting either process. `--midas-repo` selects a different gravity-comp

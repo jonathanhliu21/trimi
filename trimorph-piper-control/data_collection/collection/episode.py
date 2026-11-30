@@ -191,6 +191,8 @@ class EpisodeBuffer:
         self.piper_rows: list[dict[str, object]] = []
         self.quest_rows: list[dict[str, object]] = []
         self.mocap_rows: list[dict[str, object]] = []
+        # Routine pedal holds (torque on) and releases, in hand-worker order.
+        self.hand_routine_events: list[dict[str, object]] = []
         self.video_done = threading.Event()
         self.grav_comp_calib_sha256_at_start = (
             _sha256_or_none(getattr(config, "grav_comp_calib", None))
@@ -225,6 +227,10 @@ class EpisodeBuffer:
         with self.lock:
             if self.stop_ns is None and row["monotonic_ns"] >= self.start_ns:
                 self.mocap_rows.append(row)
+
+    def append_hand_routine_event(self, event: dict[str, object]) -> None:
+        with self.lock:
+            self.hand_routine_events.append(event)
 
     def mark_stopped(self, reason: str) -> None:
         self.stop_ns = time.monotonic_ns()
@@ -278,6 +284,8 @@ class EpisodeBuffer:
         mocap_rows: list[dict[str, object]],
     ) -> dict[str, Any]:
         stop_ns = self.stop_ns or time.monotonic_ns()
+        with self.lock:
+            hand_routine_events = [dict(event) for event in self.hand_routine_events]
         follower_config = getattr(self.config, "follower_hand_config", None)
         follower_port = getattr(self.config, "follower_hand_port", None)
         has_camera = hasattr(self.config, "task_camera_width") and bool(
@@ -460,6 +468,15 @@ class EpisodeBuffer:
                 # Operating mode the positions were read in (None: left as found).
                 "read_operating_mode": getattr(self.config, "hand_operating_mode", None),
                 "torque": "off" if follower_config is None else "force_feedback",
+                # Torque is on only between a routine "hold" (or "holding_at_start") and the next "release".
+                "hand_routine": {
+                    "enabled": getattr(self.config, "hand_routine_key_code", None) is not None,
+                    "pedal_key_code": getattr(self.config, "hand_routine_key_code", None),
+                    "motor_ids": list(getattr(self.config, "hand_routine_motor_ids", ())),
+                    "pose_file": (str(self.config.hand_routine_file)
+                                  if getattr(self.config, "hand_routine_key_code", None) is not None else None),
+                    "events": hand_routine_events,
+                },
                 "samples_outside_yaml_limits": (
                     hand_samples_outside_limits(self.config.hand_config, leader_hand_rows)
                     if kinesthetic_hand

@@ -42,7 +42,21 @@ IMAGE = 'runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404'
 GPUS = ['NVIDIA RTX PRO 6000 Blackwell Server Edition',
         'NVIDIA RTX PRO 6000 Blackwell Workstation Edition']
 ENTITY, PROJECT = 'jonathanhliu21-ucla', 'trimi-training'
-VARIANTS = {'camera': ['camera_0'], 'camera_hand': ['camera_0', 'hand_pose_abs']}
+VARIANTS = {'camera': ['camera_0'], 'camera_hand': ['camera_0', 'hand_pose_abs'],
+            'camera_hand_recent100': ['camera_0', 'hand_pose_abs'],
+            'camera_hand_recent80': ['camera_0', 'hand_pose_abs'],
+            'camera_hand_recent60': ['camera_0', 'hand_pose_abs']}
+# Train only on the N most recent (highest-index) training episodes; validation split unchanged.
+RECENT = {'camera_hand_recent100': 100, 'camera_hand_recent80': 80, 'camera_hand_recent60': 60}
+
+
+def train_indices(variant, report):
+    train = sorted(report['train_all_indices'])
+    n = RECENT.get(variant)
+    if n is None:
+        return train
+    assert len(train) >= n, f'only {len(train)} training episodes for {variant}'
+    return train[-n:]
 TASK = ROOT / 'shortcut_policy/config/tasks/trimi_image_hand_cond.yaml'
 LOADER_DIRS = (('camera/mp4_files', '.mp4'), ('processed_encoder_t', '.npy'),
                ('absolute_action_t', '.npy'), ('syncs', '.npz'))
@@ -297,8 +311,8 @@ def stage(args):
         parts = build_dataset_parts(dataset, local)
     archives = {path.name: path for path in parts}
     archives['source.tar.gz'] = local / 'source.tar.gz'
-    print('Dataset pieces:', {n: f'{p.stat().st_size / 1024**3:.2f} GiB' for n, p in archives.items()}, flush=True)
     print('Source files archived:', build_source_tar(archives['source.tar.gz']), flush=True)
+    print('Dataset pieces:', {n: f'{p.stat().st_size / 1024**3:.2f} GiB' for n, p in archives.items()}, flush=True)
     artifacts = [{'key': prefix + 'staging/' + name, 'size': path.stat().st_size, 'sha256': digest(path)}
                  for name, path in archives.items()] + SHARED_ARTIFACTS
     manifest = {'campaign': args.campaign, 'dataset': dataset.name, 'dataset_source': str(dataset),
@@ -393,7 +407,10 @@ def ensure_watchdog(campaign, path):
 
 
 def create_pods(args, credentials, manifest, mcp, deployment, path):
-    for variant in VARIANTS:
+    report = json.loads((ROOT / 'data' / args.campaign / 'dataset_report.json').read_text())
+    for variant in args.variants.split(','):
+        if variant not in VARIANTS:
+            raise ValueError('Unknown variant ' + variant)
         if any(p['variant'] == variant for p in deployment['pods']):
             continue
         name = f'{args.campaign}_{variant}'
@@ -410,10 +427,12 @@ def create_pods(args, credentials, manifest, mcp, deployment, path):
                 now = time.time()
                 env = {k: credentials[k] for k in ('WANDB_API_KEY', 'RUNPOD_SHUTDOWN_KEY')}
                 env.update(TRIMI_CAMPAIGN=args.campaign, TRIMI_DATASET_NAME=manifest['dataset'],
-                           TRIMI_OBSERVATION_MODE=variant, TRIMI_VARIANT=variant,
+                           TRIMI_OBSERVATION_MODE=('camera_hand' if 'hand_pose_abs' in VARIANTS[variant] else 'camera'), TRIMI_VARIANT=variant,
                            TRIMI_MAX_TRAIN_EPISODES='null', TRIMI_CHECKPOINT_TOPK='0',
                            TRIMI_KEEP_SMOKE_CHECKPOINTS='0', TRIMI_MIN_FREE_GIB=str(MIN_FREE_GIB),
                            TRIMI_WANDB_RUN_ID=wandb_id,
+                           TRIMI_TRAIN_EPISODE_INDICES=(json.dumps(train_indices(variant, report), separators=(',', ':'))
+                                                        if variant in RECENT else ''),
                            TRIMI_BOOTSTRAP=f'/workspace/experiments/{args.campaign}/staging/bootstrap.py',
                            TRIMI_DEADLINE_TIMESTAMP=str(now + MAX_RUNTIME), MAX_RUNTIME_SECONDS=str(MAX_RUNTIME),
                            TRIMI_RUNTIME_FROM_START='1', TRIMI_EXPECTED_GPU_FAMILY='RTX PRO 6000',
@@ -450,6 +469,7 @@ def create_pods(args, credentials, manifest, mcp, deployment, path):
         pod_id = pod.get('pod', pod)['id']
         record = {
             'id': pod_id, 'variant': variant, 'mode': variant, 'observations': VARIANTS[variant],
+            'train_episodes': len(train_indices(variant, report)),
             'gpu': selection['gpu'], 'gpu_availability_at_create': selection['availability'],
             'catalog_price_per_hour': selection['price'],
             'wandb_run_id': wandb_id, 'wandb_run_name': name,
@@ -467,7 +487,7 @@ def create_pods(args, credentials, manifest, mcp, deployment, path):
         live = live.get('pod', live)
         print(f'{variant}: read-back', json.dumps(sanitized(live)), 'fields:', sorted(live), flush=True)
         assert live['id'] == pod_id
-        record['cost_per_hour'] = live.get('costPerHr', live.get('adjustedCostPerHr'))
+        record['cost_per_hour'] = live.get('cost', live.get('costPerHr', live.get('adjustedCostPerHr')))
         save(path, deployment)
 
 
@@ -490,7 +510,7 @@ def differences(a, b, path=''):
 
 # Fields that legitimately differ between the two runs.
 PER_RUN = {'logging.name', 'logging.id', 'multi_run.run_dir', 'multi_run.wandb_name_base',
-           'tasks.env_runner.output_dir'}
+           'tasks.env_runner.output_dir', 'tasks.dataset.train_episode_indices'}
 
 
 def verify(args):
@@ -541,7 +561,7 @@ def verify(args):
                     'online_wandb_config': config['logging']['mode'] == 'online' and config['logging']['project'] == PROJECT
                                            and config['logging']['id'] == pod['wandb_run_id'],
                     'split_matches_report': split['episodes'] == expected['n_episodes']
-                                            and split['train'] == expected['train_all_indices']
+                                            and split['train'] == train_indices(variant, expected)
                                             and split['validation'] == expected['validation_indices'],
                     'epochs_500': config['training']['num_epochs'] == 500,
                 }
@@ -576,12 +596,13 @@ def verify(args):
                     print('Removed staged dataset piece after extraction:', key, flush=True)
             result['staged_dataset_pieces'] = 'removed after both pods extracted them; local copies kept'
         if len(configs) == len(pods):
-            a, b = (strip_hand(configs[v]) for v in pods)
-            diff = [d for d in differences(a, b) if d not in PER_RUN]
+            first, *rest = (strip_hand(configs[v]) for v in pods)
+            diff = sorted({d for other in rest for d in differences(first, other) if d not in PER_RUN})
             result['identical_hyperparameters'] = not diff
             if diff:
                 result['hyperparameter_differences'] = diff
-            result['identical_splits'] = len({json.dumps([splits[v]['train'], splits[v]['validation']]) for v in pods}) == 1
+            result['identical_splits'] = (len({json.dumps(splits[v]['validation']) for v in pods}) == 1
+                                          and all(splits[v]['train'] == train_indices(v, expected) for v in pods))
         runs_ok = all(r.get('smoke_verified') and r.get('reload_log_verified') and r.get('main_backbone_verified')
                       and r.get('main_checkpoint_verified') and r.get('online_metrics_verified')
                       and all((r.get('config_checks') or {'x': False}).values()) for r in result['runs'].values())
@@ -608,6 +629,7 @@ def main():
     parser.add_argument('--delete-old-archive', action='store_true')
     parser.add_argument('--delete-first-campaign-scratch', action='store_true')
     parser.add_argument('--minutes', type=float, default=120)
+    parser.add_argument('--variants', default='camera,camera_hand', help='comma list of VARIANTS keys to launch')
     args = parser.parse_args()
     if not NAME.match(args.campaign):
         sys.exit('Campaign must be a simple identifier')

@@ -63,7 +63,21 @@ class SharedState:
         self._latest_arm_health: ArmHealth | None = None
         self._latest_piper_joints: PiperJointSample | None = None
         self._latest_piper_controller_status: PiperControllerStatus | None = None
+        # Routine pedal -> leader hand worker, the only thread on the hand's bus:
+        # (pose,) holds the fingers at pose, (None,) releases them, None: nothing pending.
+        self._hand_hold_request: tuple[np.ndarray | None] | None = None
         self.shutdown = threading.Event()
+
+    def request_hand_hold(self, pose: np.ndarray | None) -> None:
+        """Ask the hand worker to hold the fingers at pose (torque on), or with None to release them."""
+        with self._lock:
+            self._hand_hold_request = (None if pose is None else np.asarray(pose, dtype=np.float64).copy(),)
+
+    def take_hand_hold_request(self) -> tuple[np.ndarray | None] | None:
+        """The latest hold request, once; a newer request replaces an untaken one."""
+        with self._lock:
+            request, self._hand_hold_request = self._hand_hold_request, None
+            return request
 
     def set_piper_controller_status(self, status: PiperControllerStatus) -> None:
         with self._lock:

@@ -308,6 +308,7 @@ class MidasImageDataset(Dataset):
         sync_downsample_stride: int = 1,
         source_weights=None,
         source_names=None,
+        train_episode_indices=None,
     ):
         super().__init__()
 
@@ -367,6 +368,18 @@ class MidasImageDataset(Dataset):
             max_n=max_train_episodes,
             seed=seed,
         )
+        if train_episode_indices is not None:
+            if max_train_episodes is not None:
+                raise ValueError("Use train_episode_indices or max_train_episodes, not both")
+            indices = np.asarray(train_episode_indices)
+            if indices.ndim != 1 or len(indices) == 0 or not np.issubdtype(indices.dtype, np.integer):
+                raise ValueError("train_episode_indices must be a nonempty list of integers")
+            if len(np.unique(indices)) != len(indices) or np.any(indices < 0) or np.any(indices >= len(train_mask)):
+                raise ValueError("train_episode_indices contains duplicate or out-of-range episodes")
+            if np.any(val_mask[indices]):
+                raise ValueError("train_episode_indices overlaps the validation split")
+            train_mask = np.zeros_like(train_mask)
+            train_mask[indices] = True
         sample_keys = [*rgb_keys, *lowdim_keys, "action"]
         sampler = _drop_untrainable_windows(
             SequenceSampler(

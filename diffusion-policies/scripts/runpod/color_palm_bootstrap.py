@@ -192,12 +192,16 @@ print(json.dumps(dict(name=p.name, memory_bytes=p.total_memory, torch=torch.__ve
               'tasks.dataset.max_train_episodes=' + os.environ.get('TRIMI_MAX_TRAIN_EPISODES', 'null'), 'logging.project=trimi-training',
               'training.checkpoint_every=50', f'checkpoint.topk.k={CHECKPOINT_TOPK}',
               'training.seed=42', 'tasks.dataset.seed=42']
+    TRAIN_INDICES = os.environ.get('TRIMI_TRAIN_EPISODE_INDICES', '')
+    if TRAIN_INDICES:
+        common += ['++tasks.dataset.train_episode_indices=' + TRAIN_INDICES]
     if MODE == 'camera_hand':
         common += ['++tasks.shape_meta.obs.hand_pose_abs={shape:[13],type:low_dim}']
     metadata = dict(campaign=CAMPAIGN, mode=MODE, pod_id=os.environ['RUNPOD_POD_ID'],
                     observations=['camera_0'] + (['hand_pose_abs'] if MODE == 'camera_hand' else []),
                     epochs=500, batch_size=256, seed=42, checkpoint_directory=str(RUN / 'checkpoints'),
                     max_train_episodes=os.environ.get('TRIMI_MAX_TRAIN_EPISODES', 'null'),
+                    train_episode_indices=json.loads(TRAIN_INDICES) if TRAIN_INDICES else 'all',
                     checkpoint_policy=f'latest plus best {CHECKPOINT_TOPK} by train_loss, every 50 epochs and final',
                     command=common, wandb_project='trimi-training',
                     max_runtime_seconds=float(os.environ.get('MAX_RUNTIME_SECONDS', '86400')))
@@ -231,7 +235,7 @@ print('Checkpoint model, EMA and optimizer reload verified')
     assert split['episodes'] == expected['n_episodes']
     assert split['validation'] == expected['validation_indices']
     key = 'train_100_indices' if os.environ.get('TRIMI_MAX_TRAIN_EPISODES') == '100' else 'train_all_indices'
-    assert split['train'] == expected[key]
+    assert split['train'] == (json.loads(TRAIN_INDICES) if TRAIN_INDICES else expected[key])
     expected_observations = {'camera_0'} | ({'hand_pose_abs'} if MODE == 'camera_hand' else set())
     assert set(split['observations']) == expected_observations
     if MODE == 'camera_hand':

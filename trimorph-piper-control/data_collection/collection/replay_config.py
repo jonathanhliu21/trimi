@@ -24,20 +24,20 @@ PIPER_INSTALLATION_POS = DEFAULT_PIPER_INSTALLATION_POS
 PIPER_PAYLOAD = DEFAULT_PIPER_PAYLOAD
 PIPER_DIAG_INTERVAL_S = 0.5
 PURE_POSITION_OPERATING_MODE = 3
-ACTION_SCALE = 1.0500
+ACTION_SCALE = 1.0
 JOINT_ACTION_SCALES: dict[int, float] = {
-    0: 1.1,
-    1: 1.1,
+    0: 1.0,
+    1: 1.0,
     2: 1.0,
     3: 1.0,
-    4: 1.1,
-    5: 1.1,
+    4: 1.0,
+    5: 1.0,
     6: 1.0,
-    7: 1.1,
-    8: 1.1,
+    7: 1.0,
+    8: 1.0,
     9: 1.0,
-    10: 1.1,
-    11: 1.1,
+    10: 1.0,
+    11: 1.0,
     12: 1.0,
 }
 CAMERA_WARMUP_ATTEMPTS = 60

@@ -172,6 +172,7 @@ def _velocity_rad_s_to_raw(client, velocity_rad_s: float) -> int:
 def home_thumb(
     hand: MidasHand,
     save: bool = True,
+    force_save: bool = False,
     **kwargs,
 ) -> HandConfig:
     """Home all 4 thumb motors in sequence and return the updated HandConfig.
@@ -187,6 +188,7 @@ def home_thumb(
         "thumb",
         save=save,
         check_connected=True,
+        force_save=force_save,
         **kwargs,
     )
 
@@ -194,16 +196,18 @@ def home_thumb(
 def home_fingers(
     hand: MidasHand,
     save: bool = True,
+    force_save: bool = False,
     **kwargs,
 ) -> HandConfig:
     """Home index, middle, and ring finger motors."""
-    return _home_finger_sequence(hand, "finger", save=save, **kwargs)
+    return _home_finger_sequence(hand, "finger", save=save, force_save=force_save, **kwargs)
 
 
 def home_hand(
     hand: MidasHand,
     save: bool = True,
     joints: Optional[Sequence[int]] = None,
+    force_save: bool = False,
     **kwargs,
 ) -> HandConfig:
     """Home selected joints, or the entire hand when ``joints`` is ``None``.
@@ -225,6 +229,7 @@ def home_hand(
         hand,
         "hand",
         save=save,
+        force_save=force_save,
         initial_offsets=offsets,
         initial_homed_motor_indices=homed_motor_indices,
         selected_joint_indices=selected_joint_indices,
@@ -274,6 +279,7 @@ def _home_finger_sequence(
     hand: MidasHand,
     label: str,
     save: bool = True,
+    force_save: bool = False,
     initial_offsets: Optional[Sequence[float]] = None,
     initial_homed_motor_indices: Optional[Sequence[int]] = None,
     selected_joint_indices: Optional[frozenset[int]] = None,
@@ -321,6 +327,7 @@ def _home_finger_sequence(
         label,
         save,
         pre_zero_motor_id=MIDDLE_MCP_ABDUCT_MOTOR_ID,
+        force_save=force_save,
     )
 
 
@@ -330,6 +337,7 @@ def _home_table(
     label: str,
     save: bool = True,
     check_connected: bool = True,
+    force_save: bool = False,
     **kwargs,
 ) -> HandConfig:
     offsets = list(hand.config.home_offsets)
@@ -341,7 +349,7 @@ def _home_table(
         check_connected=check_connected,
         **kwargs,
     )
-    return _finish_homing(hand, offsets, homed_motor_indices, label, save)
+    return _finish_homing(hand, offsets, homed_motor_indices, label, save, force_save=force_save)
 
 
 def _home_entries(
@@ -392,7 +400,13 @@ def _finish_homing(
     label: str,
     save: bool,
     pre_zero_motor_id: Optional[int] = None,
+    force_save: bool = False,
 ) -> HandConfig:
+    """Move the homed motors to software zero, then save their offsets.
+
+    With force_save, a zero move that times out (a joint that cannot reach its
+    zero) only warns: the measured offsets are still saved.
+    """
     new_config = dataclasses.replace(hand.config, home_offsets=tuple(offsets))
     hand.config = new_config
 
@@ -400,14 +414,19 @@ def _finish_homing(
         print(f"No {label} motors were homed.")
         return new_config
 
-    if pre_zero_motor_id is not None:
-        _move_homed_motor_to_zero_first(
-            hand,
-            pre_zero_motor_id,
-            homed_motor_indices,
-        )
+    try:
+        if pre_zero_motor_id is not None:
+            _move_homed_motor_to_zero_first(
+                hand,
+                pre_zero_motor_id,
+                homed_motor_indices,
+            )
 
-    _move_homed_motors_to_zero(hand, homed_motor_indices)
+        _move_homed_motors_to_zero(hand, homed_motor_indices)
+    except TimeoutError as exc:
+        if not force_save:
+            raise
+        print(f"WARNING: {exc}; --force-save: saving the measured offsets anyway.")
 
     if save:
         new_config.save_merged_offsets(homed_motor_indices)

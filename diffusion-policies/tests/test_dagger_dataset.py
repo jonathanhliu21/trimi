@@ -132,6 +132,22 @@ class DaggerDatasetTests(unittest.TestCase):
             self.assertNotIn("source", dataset[0])
             self.assertNotIn("source", dataset.get_validation_dataset()[0])
 
+    def test_explicit_nested_training_subsets_keep_validation_fixed(self):
+        full = make_dataset(str(self.root_a))
+        train = np.flatnonzero(full.train_mask).tolist()
+        small = make_dataset(str(self.root_a), train_episode_indices=train[:2])
+        medium = make_dataset(str(self.root_a), train_episode_indices=train[:4])
+        for dataset in (small, medium):
+            np.testing.assert_array_equal(dataset.val_mask, full.val_mask)
+        self.assertLess(set(np.flatnonzero(small.train_mask)), set(np.flatnonzero(medium.train_mask)))
+        self.assertLess(set(np.flatnonzero(medium.train_mask)), set(train))
+        held_out = int(np.flatnonzero(full.val_mask)[0])
+        for indices in ([held_out], [train[0], train[0]], [-1], [8], [], [0.5]):
+            with self.subTest(indices=indices), self.assertRaises(ValueError):
+                make_dataset(str(self.root_a), train_episode_indices=indices)
+        with self.assertRaises(ValueError):
+            make_dataset(str(self.root_a), train_episode_indices=train[:2], max_train_episodes=3)
+
     def test_two_roots_concatenate_in_order_with_per_source_validation(self):
         dataset = make_dataset([str(self.root_a), str(self.root_b)])
         single_a = make_dataset(str(self.root_a))

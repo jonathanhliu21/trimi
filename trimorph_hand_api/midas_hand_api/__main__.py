@@ -138,6 +138,12 @@ def main() -> None:
     parser.add_argument("--home-fingers", action="store_true", help="Run finger homing sequence and save config")
     parser.add_argument("--config", default=None, help="Path to a saved config YAML")
     parser.add_argument(
+        "--force-save",
+        action="store_true",
+        help="With --home/--home-thumb/--home-fingers: save the measured offsets even if "
+        "the hand does not reach software zero afterwards",
+    )
+    parser.add_argument(
         "--scan",
         action="store_true",
         help="Scan a range of motor IDs and exit",
@@ -304,11 +310,11 @@ def main() -> None:
             _disable_unselected_motors(config, set(config.motor_ids))
             hand.configure(enable_torque=True)
             if args.home:
-                home_hand(hand)
+                home_hand(hand, force_save=args.force_save)
             elif args.home_thumb:
-                home_thumb(hand)
+                home_thumb(hand, force_save=args.force_save)
             else:
-                home_fingers(hand)
+                home_fingers(hand, force_save=args.force_save)
             return
 
         try:

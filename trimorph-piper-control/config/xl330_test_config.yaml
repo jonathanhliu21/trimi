@@ -134,7 +134,7 @@ homing:
     - 1
   middle_mcp_flex_pre_abduct_position_rad: -0.05
 homing_current_limit_ma:
-  3: 500
+  3: 1000
 homing_stay_at_stop:
 - 2
 - 3

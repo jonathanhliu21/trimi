@@ -293,6 +293,47 @@ def set_operating_mode_torque_off(hand: Any, operating_mode: int) -> None:
     )
 
 
+def hand_routine_event(event: str, pose: np.ndarray | None, monotonic_ns: int | None = None,
+                       motor_ids: Sequence[int] = ()) -> dict[str, object]:
+    """positions_rad covers every motor; only motor_ids have torque on during a hold."""
+    return {
+        "monotonic_ns": time.monotonic_ns() if monotonic_ns is None else int(monotonic_ns),
+        "event": event,
+        "motor_ids": [int(motor_id) for motor_id in motor_ids],
+        "positions_rad": None if pose is None else [float(value) for value in pose],
+    }
+
+
+def apply_hand_hold(hand: Any, pose: Sequence[float] | None, motor_ids: Sequence[int]) -> np.ndarray | None:
+    """Routine pedal, on the worker thread: hold motor_ids at pose with torque on; None releases them.
+
+    pose covers every hand motor; the others stay torque-off. Returns the commanded
+    pose (clipped to the YAML limits), or None after a release.
+    """
+
+    held = set(int(motor_id) for motor_id in motor_ids)
+    ids = [int(motor_id) for motor_id in hand.motor_ids if int(motor_id) in held]
+    if pose is None:
+        hand.disable_torque(ids)
+        return None
+    requested = np.asarray(pose, dtype=np.float64)
+    target = np.asarray(hand.clip_positions(requested.copy()), dtype=np.float64)
+    index = [list(hand.motor_ids).index(motor_id) for motor_id in ids]
+    clipped = [motor_id for motor_id, i in zip(ids, index) if abs(requested[i] - target[i]) > 1e-9]
+    if clipped:
+        print(f"WARNING: routine pose clipped to the YAML limits on motors {' '.join(map(str, clipped))}.", flush=True)
+    raw = (target[index] * np.asarray(hand.config.joint_signs_array, dtype=np.float64)[index]
+           + np.asarray(hand.config.home_offsets_array, dtype=np.float64)[index])
+    client = hand._client()
+    # The goal before torque, so torque-on does not jump to a stale goal; and again after,
+    # because enabling torque can reset the goal to the present position (the fingers
+    # then only stiffen where they are instead of moving to the routine pose).
+    client.write_desired_pos(ids, raw)
+    hand.enable_torque(ids)
+    client.write_desired_pos(ids, raw)
+    return target
+
+
 def run_leader_hand_worker(
     config: HandOnlyCollectionConfig,
     shared: SharedState,
@@ -312,6 +353,10 @@ def run_leader_hand_worker(
         if config.follower_hand_config is not None:
             raise ValueError("hand_operating_mode needs a torque-off leader (no follower)")
         hand_config = replace(hand_config, operating_mode=int(read_operating_mode))
+    routine = getattr(config, "hand_routine_key_code", None) is not None
+    routine_motor_ids = tuple(getattr(config, "hand_routine_motor_ids", ()))
+    if routine and read_operating_mode is None:
+        raise ValueError("The routine pedal needs the torque-off kinesthetic hand (hand_operating_mode)")
     hand = MidasHand(config=hand_config, autoconnect=True)
     verify_connected_hand(hand, role="primary")
     force_feedback = TrimorphForceFeedbackController(
@@ -341,6 +386,7 @@ def run_leader_hand_worker(
     sample_idx = 0
     sample_session: EpisodeBuffer | None = None
     mode_changed = False
+    held_pose: np.ndarray | None = None  # routine pose the fingers are held at, torque on
     try:
         if read_operating_mode is not None:
             # Set first, so a configure() that fails part-way still restores the mode.
@@ -350,6 +396,12 @@ def run_leader_hand_worker(
             print(
                 f"TRIMORPH hand: torque off, read in operating mode {read_operating_mode} "
                 f"(the YAML's mode {yaml_operating_mode} is restored on exit)."
+            )
+        if routine:
+            # A routine hold moves at the follower/executor hand speed, never at full speed.
+            hand.set_motion_profile(
+                profile_velocity_rad_s=config.follower_profile_velocity_rad_s,
+                profile_acceleration_rad_s2=config.follower_profile_acceleration_rad_s2,
             )
         initial_positions = np.asarray(hand.read_pos(), dtype=np.float64)
         force_feedback.start(initial_positions)
@@ -388,10 +440,21 @@ def run_leader_hand_worker(
                     next_feedback_ns += feedback_period_ns
 
             session = recorder.current()
+            if session is not None and session is not sample_session:
+                sample_session = session
+                sample_idx = 0
+                if held_pose is not None:  # a hold carried over from before this episode
+                    session.append_hand_routine_event(
+                        hand_routine_event("holding_at_start", held_pose, session.start_ns, routine_motor_ids))
+            if routine:
+                request = shared.take_hand_hold_request()
+                if request is not None:
+                    held_pose = apply_hand_hold(hand, request[0], routine_motor_ids)
+                    if session is not None:
+                        session.append_hand_routine_event(hand_routine_event(
+                            "hold" if held_pose is not None else "release", held_pose,
+                            motor_ids=routine_motor_ids))
             if session is not None:
-                if session is not sample_session:
-                    sample_session = session
-                    sample_idx = 0
                 row: dict[str, object] = {
                     "sample_idx": sample_idx,
                     "monotonic_ns": sample_ns,
