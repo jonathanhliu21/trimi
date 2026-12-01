@@ -309,12 +309,14 @@ def main() -> None:
         if args.home or args.home_thumb or args.home_fingers:
             _disable_unselected_motors(config, set(config.motor_ids))
             hand.configure(enable_torque=True)
+            # Save calibration back to the config that was loaded, if any.
+            save_path = args.config or DEFAULT_CONFIG_PATH
             if args.home:
-                home_hand(hand, force_save=args.force_save)
+                home_hand(hand, force_save=args.force_save, config_path=save_path)
             elif args.home_thumb:
-                home_thumb(hand, force_save=args.force_save)
+                home_thumb(hand, force_save=args.force_save, config_path=save_path)
             else:
-                home_fingers(hand, force_save=args.force_save)
+                home_fingers(hand, force_save=args.force_save, config_path=save_path)
             return
 
         try:

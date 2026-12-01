@@ -399,6 +399,7 @@ def _run_home(args: argparse.Namespace, config: HandConfig) -> None:
             hand,
             save=False,
             joints=args.joints,
+            force_save=args.force_save,
             current_threshold_ma=args.current_threshold_ma,
             homing_velocity_rad_s=args.velocity_rad_s,
         )
@@ -1087,6 +1088,11 @@ def _build_parser() -> argparse.ArgumentParser:
     home.add_argument("--current-threshold-ma", type=float, default=200.0)
     home.add_argument("--velocity-rad-s", type=float, default=1.5)
     home.add_argument("--yes", action="store_true", help="Skip the MOVE prompt")
+    home.add_argument(
+        "--force-save",
+        action="store_true",
+        help="Save measured home offsets even if moving to software zero times out",
+    )
 
     profile_move = commands.add_parser(
         "profile_move",

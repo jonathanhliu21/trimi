@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pathlib
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from math import pi
 from typing import Mapping, Optional, Sequence, Tuple, Union
 
@@ -54,6 +55,64 @@ DEFAULT_FINGER_HOMING_TABLE: Tuple[HomingEntry, ...] = (
     (11, "Ring MCP flex", -0.05, 1),
     (12, "Ring MCP abduct", -0.81, 1),
 )
+
+
+def read_config_yaml(path: Union[str, pathlib.Path]) -> dict:
+    """Read a hand config YAML with its homing results applied.
+
+    A config may name a separate ``home_offsets_file`` (relative to the config's
+    folder) that holds the offsets homing measured; homing writes only that file,
+    so the config itself stays fixed. Its ``home_offsets`` replace the config's
+    by motor ID, and ``home_offsets_file`` comes back as an absolute path. A
+    named file that does not exist is an error, never a silent fallback.
+    """
+    path = pathlib.Path(path).expanduser()
+    with open(path) as f:
+        data = yaml.safe_load(f) or {}
+    if not isinstance(data, dict):
+        raise ValueError("configuration YAML root must be a mapping")
+    offsets_file = data.get("home_offsets_file")
+    if offsets_file is None:
+        return data
+    offsets_path = pathlib.Path(str(offsets_file)).expanduser()
+    if not offsets_path.is_absolute():
+        offsets_path = path.parent / offsets_path
+    offsets_path = offsets_path.resolve()
+    if not offsets_path.exists():
+        raise FileNotFoundError(
+            f"{path} names home_offsets_file {offsets_path}, which does not exist; "
+            "home the hand to create it"
+        )
+    with open(offsets_path) as f:
+        saved = (yaml.safe_load(f) or {}).get("home_offsets")
+    if not isinstance(saved, Mapping):
+        raise ValueError(f"{offsets_path}: home_offsets must be a mapping of motor ID to offset")
+    base = data.get("home_offsets")
+    merged = dict(base) if isinstance(base, Mapping) else {}
+    merged.update({int(motor_id): float(value) for motor_id, value in saved.items()})
+    data = dict(data)
+    data["home_offsets"] = merged
+    data["home_offsets_file"] = str(offsets_path)
+    return data
+
+
+def stable_port_name(port: Optional[str]) -> Optional[str]:
+    """The /dev/serial/by-id link for a port such as /dev/ttyUSB0, if there is one.
+
+    ttyUSB numbers follow plug-in order, so they change when several hands are
+    connected; the by-id name carries the USB adapter's serial number and does not.
+    """
+    if not port:
+        return None
+    by_id = pathlib.Path("/dev/serial/by-id")
+    try:
+        target = pathlib.Path(port).resolve()
+        for link in sorted(by_id.iterdir()):
+            if link.resolve() == target:
+                return str(link)
+    except OSError:
+        pass
+    return None
 
 
 def _repeat(value: float, n: int) -> Tuple[float, ...]:
@@ -191,6 +250,11 @@ class HandConfig:
     thumb_homing_table: Tuple[HomingEntry, ...] = DEFAULT_THUMB_HOMING_TABLE
     finger_homing_table: Tuple[HomingEntry, ...] = DEFAULT_FINGER_HOMING_TABLE
     middle_mcp_flex_pre_abduct_position_rad: float = -0.5 * pi
+    # Motor IDs that finish homing parked just off their hard stop instead of at
+    # software zero (e.g. thumb joints whose all-zero pose self-collides).
+    homing_stay_at_stop: Tuple[int, ...] = ()
+    # Separate YAML holding the homed offsets; homing saves there when it is set.
+    home_offsets_file: Optional[str] = None
 
     def __post_init__(self) -> None:
         spec = get_model_spec(self.motor_model)
@@ -364,6 +428,11 @@ class HandConfig:
                 raise ValueError("homing direction must be -1 or 1")
             if not joint_name or not np.isfinite(cad_offset):
                 raise ValueError("homing names must be non-empty and offsets finite")
+        unknown_stay = sorted(set(self.homing_stay_at_stop) - set(entry_ids))
+        if unknown_stay:
+            raise ValueError(
+                f"homing_stay_at_stop motor IDs {unknown_stay} are not in the homing tables"
+            )
         if not np.isfinite(self.middle_mcp_flex_pre_abduct_position_rad):
             raise ValueError("middle MCP flex pre-abduction position must be finite")
         if self.pip_dip_lookup is not None and not pathlib.Path(self.pip_dip_lookup).exists():
@@ -489,9 +558,71 @@ class HandConfig:
                     self.middle_mcp_flex_pre_abduct_position_rad
                 ),
             },
+            "homing_stay_at_stop": list(self.homing_stay_at_stop),
+            "home_offsets_file": self.home_offsets_file,
         }
         with open(path, "w") as f:
             yaml.safe_dump(data, f, default_flow_style=False, sort_keys=False)
+
+    def save_offsets_file(
+        self,
+        motor_indices: Sequence[int],
+        path: Union[str, pathlib.Path],
+        port: Optional[str] = None,
+        rest_reached: Optional[bool] = None,
+    ) -> pathlib.Path:
+        """Write the homed offsets to a standalone offsets file.
+
+        Offsets of motors not in ``motor_indices`` keep their saved value (or the
+        current one if the file has none), so a partial homing never drops a motor.
+        Records when homing ran and on which serial port and USB adapter, so the
+        file says which hand it was measured on.
+
+        Also writes a timestamped copy to ``homing_history/<file stem>/`` beside
+        the file, never overwritten, so past homings can be compared when a joint
+        reads wrong. Returns the path of that copy.
+        """
+        path = pathlib.Path(path)
+        existing = {}
+        if path.exists():
+            with open(path) as f:
+                existing = (yaml.safe_load(f) or {}).get("home_offsets") or {}
+        offsets = {int(motor_id): float(value) for motor_id, value in existing.items()}
+        previous = {
+            int(self.motor_ids[i]): offsets.get(int(self.motor_ids[i])) for i in motor_indices
+        }
+        for index, motor_id in enumerate(self.motor_ids):
+            if index in motor_indices or int(motor_id) not in offsets:
+                offsets[int(motor_id)] = float(self.home_offsets[index])
+        now = datetime.now().astimezone()
+        data = {
+            "homed_at": now.isoformat(timespec="seconds"),
+            "port": port,
+            "port_by_id": stable_port_name(port),
+            "homed_motor_ids": sorted(int(self.motor_ids[i]) for i in motor_indices),
+            # False: the post-homing move timed out and --force-save kept the offsets.
+            "rest_reached": rest_reached,
+            "home_offsets": dict(sorted(offsets.items())),
+            # Offsets these motors had before this homing (None: not saved before).
+            "previous_home_offsets": dict(sorted(previous.items())),
+        }
+        text = yaml.safe_dump(data, default_flow_style=False, sort_keys=False)
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        history_dir = path.parent / "homing_history" / path.name.split(".")[0]
+        history_dir.mkdir(parents=True, exist_ok=True)
+        stamp = now.strftime("%Y%m%d_%H%M%S")
+        record = history_dir / f"{stamp}.yaml"
+        suffix = 1
+        while record.exists():
+            record = history_dir / f"{stamp}_{suffix}.yaml"
+            suffix += 1
+        record.write_text(text)
+
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text(text)
+        temporary.replace(path)
+        return record
 
     def save_merged_offsets(
         self,
@@ -565,10 +696,7 @@ class HandConfig:
     def load(cls, path: Union[str, pathlib.Path] = DEFAULT_CONFIG_PATH) -> "HandConfig":
         """Load YAML as an overlay on the selected motor-model defaults."""
         path = pathlib.Path(path)
-        with open(path) as f:
-            data = yaml.safe_load(f) or {}
-        if not isinstance(data, dict):
-            raise ValueError("configuration YAML root must be a mapping")
+        data = read_config_yaml(path)
 
         model = get_model_spec(data.get("motor_model", XM335_T323.name))
         motor_ids = tuple(
@@ -609,6 +737,12 @@ class HandConfig:
                 updates["middle_mcp_flex_pre_abduct_position_rad"] = float(
                     homing["middle_mcp_flex_pre_abduct_position_rad"]
                 )
+        if data.get("home_offsets_file") is not None:
+            updates["home_offsets_file"] = data["home_offsets_file"]
+        if data.get("homing_stay_at_stop") is not None:
+            updates["homing_stay_at_stop"] = tuple(
+                int(motor_id) for motor_id in data["homing_stay_at_stop"]
+            )
         if data.get("pip_dip_lookup") is not None:
             lookup = pathlib.Path(str(data["pip_dip_lookup"])).expanduser()
             if not lookup.is_absolute():

@@ -713,20 +713,20 @@ def command_pose(robot, pose, dt):
 
 def open_leader_hand(args):
     """The worn leader TriMI, torque off, after checking it pairs with the follower calibration."""
-    import yaml
 
     from data_collection.collection.hand_common import load_hand_config, verify_connected_hand
     from inference.executor.executor import MOTOR_IDS, load_hand_class
 
-    leader_yaml = yaml.safe_load(Path(args.leader_config).expanduser().read_text())
-    follower_yaml = yaml.safe_load(Path(args.hand_config).expanduser().read_text())
+    hand_class = load_hand_class(args.hand_api_repo)
     try:
+        # After load_hand_class, so this is the checked-out hand API, not another install.
+        from midas_hand_api.config import read_config_yaml
         from scripts.teleop.trimi_teleop import check_pair
 
-        check_pair(leader_yaml, follower_yaml)
+        # Includes the offsets from a separate home_offsets_file, if a config names one.
+        check_pair(read_config_yaml(args.leader_config), read_config_yaml(args.hand_config))
     except KeyError as missing:
         print(f"WARNING: cannot check the leader/follower calibration pair (no {missing} in a YAML).", flush=True)
-    hand_class = load_hand_class(args.hand_api_repo)
     config = load_hand_config(Path(args.leader_config).expanduser(), args.leader_port, MOTOR_IDS)
     hand = hand_class(config=config, autoconnect=True)
     try:

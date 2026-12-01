@@ -21,20 +21,23 @@ position_p_gain: 2000
 position_i_gain: 100
 position_d_gain: 400
 goal_current_limit_ma: 1700
+# Homing results live in home_offsets_file and override home_offsets below
+# (kept only as a fallback for older midas_hand_api copies). Homing never edits this file.
+home_offsets_file: xl330_test_config.homing.yaml
 home_offsets:
-  0: 5.914175553056859
-  1: 5.996952265845198
-  2: 2.8706217890446473
-  3: 4.067718886075272
-  4: 0.530077736850719
-  5: 0.5884272565478601
-  6: 3.0656312681885005
-  7: 5.325126930508773
-  8: 5.131787101477696
-  9: 3.14619459595345
-  10: 5.107301658629012
-  11: 6.202505691421874
-  12: 1.2786023231036354
+  0: 5.217068659599065
+  1: 3.1644992297642713
+  2: 3.436633168247715
+  3: 2.5994258641419496
+  4: 0.5322913333963175
+  5: 0.19941750242513334
+  6: 3.143754576552383
+  7: 5.3980783925695714
+  8: 4.755340442445488
+  9: 3.0061333586177046
+  10: 5.491651220630596
+  11: 5.226272544326379
+  12: 4.63688138014783
 joint_signs:
   0: 1.0
   1: 1.0
@@ -136,5 +139,7 @@ homing:
 homing_current_limit_ma:
   3: 1000
 homing_stay_at_stop:
+- 0
+- 1
 - 2
 - 3

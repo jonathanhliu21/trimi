@@ -1,4 +1,8 @@
+import pathlib
+
+import numpy as np
 import pytest
+import yaml
 
 from midas_hand_api import homing
 from midas_hand_api.actuators import control_table as ct
@@ -202,7 +206,7 @@ def test_force_save_keeps_offsets_when_zero_move_times_out(force_save, monkeypat
 
     monkeypatch.setattr(homing, "_move_homed_motors_to_zero", timeout)
     monkeypatch.setattr(homing.time, "sleep", lambda s: None)
-    monkeypatch.setattr(HandConfig, "save_merged_offsets", lambda self, indices: saved.append(list(indices)))
+    monkeypatch.setattr(HandConfig, "save_merged_offsets", lambda self, indices, path=None: saved.append(list(indices)))
     offsets = [0.5] * len(hand.motor_ids)
 
     if not force_save:
@@ -213,3 +217,129 @@ def test_force_save_keeps_offsets_when_zero_move_times_out(force_save, monkeypat
         result = homing._finish_homing(hand, offsets, [0, 1], "thumb", save=True, force_save=True)
         assert saved == [[0, 1]]
         assert tuple(result.home_offsets) == tuple(offsets)
+
+
+def test_stay_at_stop_motors_park_off_their_hard_stop() -> None:
+    path = (
+        pathlib.Path(__file__).resolve().parents[2]
+        / "trimorph-piper-control/config/xl330_test_config.yaml"
+    )
+    if not path.exists():
+        pytest.skip("xl330_test_config.yaml not present")
+    config = HandConfig.load(path)
+    rest = homing.homing_rest_positions(config)
+    assert set(rest) == set(config.homing_stay_at_stop)
+    for motor_id, _, cad_offset, direction in config.thumb_homing_table:
+        if motor_id not in rest:
+            continue
+        sign = config.joint_signs[config.motor_ids.index(motor_id)]
+        stop = -cad_offset * sign
+        # Within the back-off of the stop, on the side homing approached from.
+        assert abs(rest[motor_id] - stop) == pytest.approx(homing.STAY_AT_STOP_BACKOFF_RAD)
+        assert (rest[motor_id] - stop) * direction * sign < 0
+
+
+def test_rest_move_targets_zero_except_stay_at_stop(monkeypatch) -> None:
+    config = HandConfig.xl330_m077(
+        thumb_homing_table=HandConfig().thumb_homing_table,
+        homing_stay_at_stop=(1,),
+    )
+    hand = MidasHand(config, autoconnect=False)
+    commanded = []
+    monkeypatch.setattr(homing.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(hand, "_read_motor_pos", lambda: np.full(len(hand.motor_ids), 0.7))
+    monkeypatch.setattr(hand, "set_motion_profile", lambda **kwargs: None)
+    monkeypatch.setattr(hand, "set_positions", lambda target, clip: commanded.append(np.array(target)))
+    monkeypatch.setattr(hand, "wait_until_reached", lambda *args, **kwargs: True)
+
+    homing._move_homed_motors_to_zero(hand, [0, 1, 4])
+
+    target = commanded[0]
+    assert target[0] == 0.0 and target[4] == 0.0
+    assert target[1] == pytest.approx(homing.homing_rest_positions(config)[1])
+    assert target[2] == 0.7  # not homed: left where it is
+
+
+def test_finish_homing_saves_to_given_config_path(monkeypatch, tmp_path) -> None:
+    hand = MidasHand(HandConfig.xl330_m077(), autoconnect=False)
+    paths = []
+    monkeypatch.setattr(homing, "_move_homed_motors_to_zero", lambda *args: None)
+    monkeypatch.setattr(homing.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(
+        HandConfig, "save_merged_offsets", lambda self, indices, path=None: paths.append(path)
+    )
+    target = tmp_path / "hand.yaml"
+    homing._finish_homing(hand, [0.5] * len(hand.motor_ids), [0], "thumb", save=True, config_path=target)
+    assert paths == [target]
+
+
+def test_stay_at_stop_must_name_homed_motors() -> None:
+    with pytest.raises(ValueError, match="homing_stay_at_stop"):
+        HandConfig.xl330_m077(homing_stay_at_stop=(3,)).validate()
+
+
+def _write_split_config(tmp_path, offsets_file="hand.homing.yaml"):
+    config = HandConfig.xl330_m077(
+        motor_ids=(0, 1), home_offsets=(1.0, 2.0), joint_signs=(1.0, 1.0),
+        joint_lower_limits=(-1.0, -1.0), joint_upper_limits=(1.0, 1.0),
+    )
+    path = tmp_path / "hand.yaml"
+    config.save(path)
+    text = path.read_text().replace("home_offsets_file: null\n", f"home_offsets_file: {offsets_file}\n")
+    path.write_text(text)
+    return path
+
+
+def test_offsets_file_overrides_config_offsets(tmp_path) -> None:
+    from midas_hand_api.config import read_config_yaml
+
+    path = _write_split_config(tmp_path)
+    (tmp_path / "hand.homing.yaml").write_text("home_offsets:\n  1: 5.0\n")
+
+    config = HandConfig.load(path)
+
+    assert tuple(config.home_offsets) == (1.0, 5.0)
+    assert config.home_offsets_file == str((tmp_path / "hand.homing.yaml").resolve())
+    assert read_config_yaml(path)["home_offsets"] == {0: 1.0, 1: 5.0}
+
+
+def test_missing_offsets_file_is_an_error(tmp_path) -> None:
+    with pytest.raises(FileNotFoundError, match="home the hand"):
+        HandConfig.load(_write_split_config(tmp_path))
+
+
+def test_homing_writes_offsets_file_and_leaves_config_untouched(monkeypatch, tmp_path) -> None:
+    path = _write_split_config(tmp_path)
+    offsets_path = tmp_path / "hand.homing.yaml"
+    offsets_path.write_text("home_offsets:\n  0: 1.0\n  1: 2.0\n")
+    before = path.read_text()
+    hand = MidasHand(HandConfig.load(path), autoconnect=False)
+    hand.port = "/dev/ttyUSB9"
+    monkeypatch.setattr(homing, "_move_homed_motors_to_zero", lambda *args: None)
+    monkeypatch.setattr(homing.time, "sleep", lambda *_: None)
+
+    homing._finish_homing(hand, [7.0, 8.0], [1], "thumb", save=True, config_path=path)
+
+    assert path.read_text() == before
+    assert tuple(HandConfig.load(path).home_offsets) == (1.0, 8.0)
+    saved = yaml.safe_load(offsets_path.read_text())
+    assert saved["homed_motor_ids"] == [1]
+    assert saved["port"] == "/dev/ttyUSB9"
+    assert saved["homed_at"]
+    assert saved["previous_home_offsets"] == {1: 2.0}
+    assert saved["rest_reached"] is True
+    records = sorted((tmp_path / "homing_history" / "hand").iterdir())
+    assert len(records) == 1 and yaml.safe_load(records[0].read_text()) == saved
+
+    # A second homing in the same second keeps the first record.
+    homing._finish_homing(hand, [7.0, 9.0], [1], "thumb", save=True, config_path=path)
+    records = sorted((tmp_path / "homing_history" / "hand").iterdir())
+    assert len(records) == 2
+    assert yaml.safe_load(offsets_path.read_text())["previous_home_offsets"] == {1: 8.0}
+
+
+def test_stable_port_name_for_unknown_port() -> None:
+    from midas_hand_api.config import stable_port_name
+
+    assert stable_port_name(None) is None
+    assert stable_port_name("/dev/does-not-exist") is None

@@ -675,9 +675,8 @@ def _import_hand_api():
 
 
 def run(args: argparse.Namespace) -> int:
-    import yaml
-
     HandConfig, MidasHand = _import_hand_api()
+    from midas_hand_api.config import read_config_yaml
     from data_collection.collection.hand_common import load_hand_config, verify_connected_hand
 
     for path in (args.leader_config, args.follower_config):
@@ -685,8 +684,8 @@ def run(args: argparse.Namespace) -> int:
             raise FileNotFoundError(f"Calibration not found: {path}. Home that hand first (see --help).")
     raw = {}
     for role, path in (("leader", args.leader_config), ("follower", args.follower_config)):
-        with path.open("r", encoding="utf-8") as stream:
-            raw[role] = yaml.safe_load(stream)
+        # Includes the offsets from a separate home_offsets_file, if the config names one.
+        raw[role] = read_config_yaml(path)
     check_pair(raw["leader"], raw["follower"])
     leader_port = _resolve_port(args.leader_port, HandConfig.load(args.leader_config).port, "leader")
     follower_port = _resolve_port(args.follower_port, HandConfig.load(args.follower_config).port, "follower")

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import dataclasses
+import pathlib
 import time
-from typing import Optional, Sequence, Tuple
+from typing import Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -15,6 +16,8 @@ from .hand import MidasHand, _profile_acceleration_rad_s2_to_raw
 
 MIDDLE_MCP_FLEX_MOTOR_ID = 8
 MIDDLE_MCP_ABDUCT_MOTOR_ID = 9
+# How far motors in ``homing_stay_at_stop`` park back from their hard stop.
+STAY_AT_STOP_BACKOFF_RAD = 0.05
 
 
 def home_motor(
@@ -173,6 +176,7 @@ def home_thumb(
     hand: MidasHand,
     save: bool = True,
     force_save: bool = False,
+    config_path: Union[str, pathlib.Path] = DEFAULT_CONFIG_PATH,
     **kwargs,
 ) -> HandConfig:
     """Home all 4 thumb motors in sequence and return the updated HandConfig.
@@ -189,6 +193,7 @@ def home_thumb(
         save=save,
         check_connected=True,
         force_save=force_save,
+        config_path=config_path,
         **kwargs,
     )
 
@@ -197,10 +202,13 @@ def home_fingers(
     hand: MidasHand,
     save: bool = True,
     force_save: bool = False,
+    config_path: Union[str, pathlib.Path] = DEFAULT_CONFIG_PATH,
     **kwargs,
 ) -> HandConfig:
     """Home index, middle, and ring finger motors."""
-    return _home_finger_sequence(hand, "finger", save=save, force_save=force_save, **kwargs)
+    return _home_finger_sequence(
+        hand, "finger", save=save, force_save=force_save, config_path=config_path, **kwargs
+    )
 
 
 def home_hand(
@@ -208,6 +216,7 @@ def home_hand(
     save: bool = True,
     joints: Optional[Sequence[int]] = None,
     force_save: bool = False,
+    config_path: Union[str, pathlib.Path] = DEFAULT_CONFIG_PATH,
     **kwargs,
 ) -> HandConfig:
     """Home selected joints, or the entire hand when ``joints`` is ``None``.
@@ -233,6 +242,7 @@ def home_hand(
         initial_offsets=offsets,
         initial_homed_motor_indices=homed_motor_indices,
         selected_joint_indices=selected_joint_indices,
+        config_path=config_path,
         **kwargs,
     )
 
@@ -283,6 +293,7 @@ def _home_finger_sequence(
     initial_offsets: Optional[Sequence[float]] = None,
     initial_homed_motor_indices: Optional[Sequence[int]] = None,
     selected_joint_indices: Optional[frozenset[int]] = None,
+    config_path: Union[str, pathlib.Path] = DEFAULT_CONFIG_PATH,
     **kwargs,
 ) -> HandConfig:
     offsets = list(initial_offsets or hand.config.home_offsets)
@@ -328,6 +339,7 @@ def _home_finger_sequence(
         save,
         pre_zero_motor_id=MIDDLE_MCP_ABDUCT_MOTOR_ID,
         force_save=force_save,
+        config_path=config_path,
     )
 
 
@@ -338,6 +350,7 @@ def _home_table(
     save: bool = True,
     check_connected: bool = True,
     force_save: bool = False,
+    config_path: Union[str, pathlib.Path] = DEFAULT_CONFIG_PATH,
     **kwargs,
 ) -> HandConfig:
     offsets = list(hand.config.home_offsets)
@@ -349,7 +362,10 @@ def _home_table(
         check_connected=check_connected,
         **kwargs,
     )
-    return _finish_homing(hand, offsets, homed_motor_indices, label, save, force_save=force_save)
+    return _finish_homing(
+        hand, offsets, homed_motor_indices, label, save,
+        force_save=force_save, config_path=config_path,
+    )
 
 
 def _home_entries(
@@ -401,11 +417,14 @@ def _finish_homing(
     save: bool,
     pre_zero_motor_id: Optional[int] = None,
     force_save: bool = False,
+    config_path: Union[str, pathlib.Path] = DEFAULT_CONFIG_PATH,
 ) -> HandConfig:
-    """Move the homed motors to software zero, then save their offsets.
+    """Move the homed motors to their rest pose, then save their offsets.
 
-    With force_save, a zero move that times out (a joint that cannot reach its
-    zero) only warns: the measured offsets are still saved.
+    The rest pose is software zero, except for motors in
+    ``hand.config.homing_stay_at_stop``, which park just off their hard stop.
+    With force_save, a rest move that times out (a joint that cannot reach its
+    target) only warns: the measured offsets are still saved.
     """
     new_config = dataclasses.replace(hand.config, home_offsets=tuple(offsets))
     hand.config = new_config
@@ -414,6 +433,7 @@ def _finish_homing(
         print(f"No {label} motors were homed.")
         return new_config
 
+    rest_reached = True
     try:
         if pre_zero_motor_id is not None:
             _move_homed_motor_to_zero_first(
@@ -427,10 +447,22 @@ def _finish_homing(
         if not force_save:
             raise
         print(f"WARNING: {exc}; --force-save: saving the measured offsets anyway.")
+        rest_reached = False
 
     if save:
-        new_config.save_merged_offsets(homed_motor_indices)
-        print(f"Config saved -> {DEFAULT_CONFIG_PATH}")
+        if new_config.home_offsets_file:
+            # The config names its own offsets file: leave the config untouched.
+            record = new_config.save_offsets_file(
+                homed_motor_indices,
+                new_config.home_offsets_file,
+                port=hand.port,
+                rest_reached=rest_reached,
+            )
+            print(f"Home offsets saved -> {new_config.home_offsets_file}")
+            print(f"Homing record      -> {record}")
+        else:
+            new_config.save_merged_offsets(homed_motor_indices, config_path)
+            print(f"Config saved -> {config_path}")
 
     time.sleep(2.0)
 
@@ -536,14 +568,48 @@ def _set_single_motor_position_and_wait(
             hand.config = previous_config
 
 
+def homing_rest_positions(config: HandConfig) -> dict[int, float]:
+    """Software positions (by motor ID) where homing parks non-zero motors.
+
+    A motor in ``config.homing_stay_at_stop`` rests at its hard stop, which is
+    ``-cad_offset * joint_sign`` in software coordinates, backed off by
+    STAY_AT_STOP_BACKOFF_RAD opposite to its homing direction. The thumb
+    sequence already ends with every thumb motor at its stop, so this pose is
+    reachable without collision.
+    """
+    stay = set(config.homing_stay_at_stop)
+    rest = {}
+    for motor_id, _, cad_offset, direction in (
+        config.thumb_homing_table + config.finger_homing_table
+    ):
+        if motor_id not in stay or motor_id not in config.motor_ids:
+            continue
+        sign = float(config.joint_signs[config.motor_ids.index(motor_id)])
+        rest[motor_id] = (
+            -cad_offset * sign - direction * sign * STAY_AT_STOP_BACKOFF_RAD
+        )
+    return rest
+
+
 def _move_homed_motors_to_zero(
     hand: MidasHand,
     homed_motor_indices: Sequence[int],
 ) -> None:
+    """Move homed motors to software zero, or to their stay-at-stop rest pose."""
     time.sleep(0.1)
-    print("Moving homed motors to software zero...")
+    rest = homing_rest_positions(hand.config)
     target = hand._read_motor_pos()
-    target[homed_motor_indices] = 0.0
+    for motor_idx in homed_motor_indices:
+        target[motor_idx] = rest.get(hand.motor_ids[motor_idx], 0.0)
+    parked = {
+        hand.motor_ids[i]: round(rest[hand.motor_ids[i]], 4)
+        for i in homed_motor_indices
+        if hand.motor_ids[i] in rest
+    }
+    print(
+        "Moving homed motors to software zero"
+        + (f" (parking at stop: {parked})..." if parked else "...")
+    )
     hand.set_motion_profile(
         profile_velocity_rad_s=0.5,
         profile_acceleration_rad_s2=20.0,
@@ -558,7 +624,7 @@ def _move_homed_motors_to_zero(
             poll_interval_s=0.01,
         )
         if not reached:
-            raise TimeoutError("Homed motors did not reach software zero within 12.00s")
+            raise TimeoutError("Homed motors did not reach their rest pose within 12.00s")
     finally:
         hand.set_motion_profile(
             profile_velocity_rad_s=None,
