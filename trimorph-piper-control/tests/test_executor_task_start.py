@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import numpy as np
+import yaml
 
 from data_collection.collection import config as defaults
 from data_collection.collection.task_start import write_task_start
@@ -25,6 +26,10 @@ class ExecutorTaskStartTests(unittest.TestCase):
         self.hand_config = self.root / "hand.yaml"
         original = executor.CONTROL_ROOT / defaults.KINESTHETIC_HAND_CONFIG
         self.hand_config.write_bytes(original.read_bytes())
+        # The config names its homing results file relative to itself; copy that too.
+        offsets_file = yaml.safe_load(original.read_text()).get("home_offsets_file")
+        if offsets_file:
+            (self.root / offsets_file).write_bytes((original.parent / offsets_file).read_bytes())
         self.hand_hash = hashlib.sha256(self.hand_config.read_bytes()).hexdigest()
         self.start_log = self.root / "starts.jsonl"
         self.profile_path = self.root / "task.json"

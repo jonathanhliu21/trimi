@@ -73,7 +73,7 @@ DEFAULT_GRAV_COMP_CALIB = (
 )
 # The hand and YAML the rollout uses, read in the executor's operating mode
 # (inference/executor/executor.py sets operating_mode=3), torque off.
-KINESTHETIC_HAND_CONFIG = Path("config/xl330_new_hand_transparent.yaml")
+KINESTHETIC_HAND_CONFIG = Path("config/xl330_test_config.yaml")
 KINESTHETIC_HAND_PORT = "/dev/ttyUSB0"
 KINESTHETIC_HAND_OPERATING_MODE = 3
 # Kinesthetic routine pedal (collection/hand_routine.py): tap = hold the saved finger
@@ -237,7 +237,7 @@ DEFAULT_TEACHER_MODE_POLL_HZ = 20.0
 DEFAULT_HOLD_DELETE_S = 2.0
 DEFAULT_READY_SECONDS = 0.2
 DEFAULT_FOOT_PEDAL_DEBOUNCE_S = 0.5
-DEFAULT_HAND_CONFIG = Path("config/hand.yaml")
+DEFAULT_HAND_CONFIG = Path("config/xl330_test_config.yaml")
 DEFAULT_HAND_PORT = "/dev/serial/by-id/REPLACE_WITH_TRIMORPH_HAND"
 DATA_COLLECTION_MODE = "data_collection"
 RETARGET_ONLY_MODE = "retarget_only"

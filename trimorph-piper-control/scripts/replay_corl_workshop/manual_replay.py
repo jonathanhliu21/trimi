@@ -30,7 +30,7 @@ from scripts.piper_api.piper_api import PiperAPI  # noqa: E402
 
 PIPER_FIELDS = ("x", "y", "z", "roll", "pitch", "yaw")
 POSITION_COLUMN = re.compile(r"pos_(\d+)\Z")
-DEFAULT_HAND_CONFIG = Path("config/hand.yaml")
+DEFAULT_HAND_CONFIG = Path("config/xl330_test_config.yaml")
 DEFAULT_HAND_PORT = "/dev/serial/by-id/REPLACE_WITH_TRIMORPH_HAND"
 DEFAULT_RATE_HZ = 30.0
 DEFAULT_PREPOSITION_SECONDS = 3.0
