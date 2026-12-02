@@ -23,7 +23,7 @@ class ExportTests(unittest.TestCase):
         exporter.write_csv(path, rows)
 
     def fixture(self, root, index=2, outcome='success', intervals=((30, 75), (85, 110)), bad_hand=False,
-                takeover='kinesthetic', takeover_frame=None, hand_ramp_s=None, legacy_piper=False):
+                takeover='kinesthetic', takeover_frame=None, hand_ramp_s=None, legacy_piper=False, hand_only=False):
         raw = root / 'raw' / f'episode_{index:06d}'
         raw.mkdir(parents=True)
         origin = 1_000_000_000
@@ -34,6 +34,8 @@ class ExportTests(unittest.TestCase):
             dagger['takeover_ns'] = int(frame_ns[takeover_frame])
         if hand_ramp_s is not None:
             dagger['takeover_settings'] = {'hand_ramp_s': hand_ramp_s}
+        if hand_only:
+            dagger['hand_only'] = True
         meta = dict(status='complete', started_monotonic_ns=origin, piper={}, camera={'fps': 30}, dagger=dagger,
                     hand={'label_source': 'leader' if takeover == 'teleop' else 'follower'})
         (raw / 'metadata.json').write_text(json.dumps(meta))
@@ -151,6 +153,35 @@ class ExportTests(unittest.TestCase):
             # Exporting the export again keeps its hand labels.
             self.run_export(out, again, trim=False, min_rows=5)
             np.testing.assert_array_equal(np.load(base.processed_paths(again, 0).hand_path), np.load(paths.hand_path))
+
+    def test_hand_only_toggles_label_each_human_interval_and_its_hand(self):
+        for takeover in ('teleop', 'kinesthetic'):
+            with self.subTest(takeover=takeover), tempfile.TemporaryDirectory() as d:
+                root, out = Path(d)/'dataset', Path(d)/'full'
+                # The takeover pedal gave the hand to the operator at frames 20 and 70 and back at 50.
+                self.fixture(root, takeover=takeover, takeover_frame=20, intervals=((20, 50), (70, 100)),
+                             hand_ramp_s=.2, hand_only=True)
+                records, _ = self.run_export(root, out, trim=False, min_rows=5)
+                self.assertTrue(records[0]['hand_only'])
+                paths = base.processed_paths(out, 0)
+                with np.load(paths.sync_path) as sync:
+                    hand = np.load(paths.hand_path)[sync['encoder_idx'], 0]
+                    control = sync['control']
+                    self.assertTrue(sync['train_mask'].all())  # no handoff, kinesthetic included
+                # Control returns to the policy between hand-overs.
+                np.testing.assert_array_equal(control, ['policy']*20 + ['human']*31 + ['policy']*19
+                                              + ['human']*31 + ['policy']*19)
+                if takeover == 'teleop':
+                    # The leader within each interval after its 0.2 s ramp; the follower whenever the policy
+                    # had the hand.
+                    for frames in (slice(0, 26), slice(55, 76), slice(105, 120)):
+                        np.testing.assert_allclose(hand[frames], .5)
+                    for frames in (slice(28, 50), slice(78, 100)):
+                        self.assertTrue(np.all(hand[frames] <= .4))
+                # Each hand-over trims to its own correction.
+                trimmed, _ = self.run_export(out, Path(d)/'compact', min_rows=5)
+                self.assertEqual(len(trimmed), 2)
+                self.assertTrue(all(record['hand_only'] for record in trimmed))
 
     def test_recordings_without_can_receive_times_keep_poll_time_poses(self):
         with tempfile.TemporaryDirectory() as d:

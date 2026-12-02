@@ -253,3 +253,4 @@ def test_hand_model_verification_uses_selected_config(
     hand.dxl_client = PingClient()
 
     assert hand.verify_models() == {4: other_model}
+

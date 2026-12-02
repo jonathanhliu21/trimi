@@ -1,0 +1,22 @@
+homed_at: '2026-12-01T11:32:40-08:00'
+port: /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBEO3G5-if00-port0
+port_by_id: /dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FTBEO3G5-if00-port0
+homed_motor_ids:
+- 0
+rest_reached: true
+home_offsets:
+  0: 1.346835131763593
+  1: 3.1813730184310134
+  2: 3.4350991874598296
+  3: 2.536532651838639
+  4: 0.5338253141842031
+  5: 0.18867963690993386
+  6: 3.169832249946439
+  7: 5.126563793113813
+  8: 4.752272480869716
+  9: 3.0199391857086755
+  10: 5.50392306693368
+  11: 5.230874486690037
+  12: 4.575522148632405
+previous_home_offsets:
+  0: 7.620816554215866

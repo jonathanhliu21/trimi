@@ -308,6 +308,14 @@ def _load_config(
     path: Path,
     motor_ids: Optional[Sequence[int]] = None,
 ) -> HandConfig:
+    with path.open(encoding="utf-8") as stream:
+        data = yaml.safe_load(stream) or {}
+    if isinstance(data, dict) and "homed_motor_ids" in data and "motor_model" not in data:
+        raise ValueError(
+            f"{path} is a homing results sidecar, not a hand configuration. "
+            "Use --config config/xl330_test_config.yaml; its home_offsets_file "
+            "loads the saved offsets automatically."
+        )
     full_config = HandConfig.load(path)
     if full_config.motor_model not in SUPPORTED_MOTOR_MODELS:
         raise ValueError(
@@ -395,25 +403,18 @@ def _run_home(args: argparse.Namespace, config: HandConfig) -> None:
         hand.connect()
         _verify_bus(hand)
         hand.configure(enable_torque=False)
-        calibrated = home_hand(
+        home_hand(
             hand,
-            save=False,
+            save=True,
+            config_path=args.config,
             joints=args.joints,
             force_save=args.force_save,
             current_threshold_ma=args.current_threshold_ma,
             homing_velocity_rad_s=args.velocity_rad_s,
         )
-        saved_indices = (
-            range(calibrated.n_motors)
-            if args.joints is None
-            else [calibrated.motor_ids.index(motor_id) for motor_id in args.joints]
-        )
-        calibrated.save_merged_offsets(
-            saved_indices,
-            args.config,
-        )
         homed = f"motor IDs {selected_ids}"
-        print(f"Homing complete; measured offsets for {homed} merged into {args.config}")
+        destination = config.home_offsets_file or args.config
+        print(f"Homing complete; measured offsets for {homed} saved to {destination}")
     finally:
         if hand.is_connected:
             hand.shutdown()

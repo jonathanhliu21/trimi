@@ -128,3 +128,4 @@ def test_current_limit_uses_selected_model_ceiling() -> None:
     assert xl_client.writes == [
         ([0], [1000], ct.ADDR_GOAL_CURRENT, ct.LEN_GOAL_CURRENT)
     ]
+

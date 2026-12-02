@@ -30,7 +30,9 @@ class ExecutorTaskStartTests(unittest.TestCase):
         offsets_file = yaml.safe_load(original.read_text()).get("home_offsets_file")
         if offsets_file:
             (self.root / offsets_file).write_bytes((original.parent / offsets_file).read_bytes())
-        self.hand_hash = hashlib.sha256(self.hand_config.read_bytes()).hexdigest()
+        from midas_hand_api.config import calibration_sha256
+
+        self.hand_hash = calibration_sha256(self.hand_config)
         self.start_log = self.root / "starts.jsonl"
         self.profile_path = self.root / "task.json"
         self.default_log_patch = patch.object(executor, "DEFAULT_START_LOG", self.start_log)

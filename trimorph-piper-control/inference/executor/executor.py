@@ -19,7 +19,8 @@ returns the arm and hand to that start, and a second press resumes the policy.
 No leader-to-follower retargeting is used.
 --dagger DATASET_ROOT (inference/executor/dagger.py) records every rollout and,
 on the takeover pedal, hands the rest of the episode to the operator by
-teleoperation or kinesthetic teaching (HG-DAgger).
+teleoperation or kinesthetic teaching (HG-DAgger). With --dagger-hand-only it
+hands over only the hand and the policy keeps driving the arm.
 """
 from __future__ import annotations
 
@@ -239,6 +240,7 @@ def validate_task_start_for_executor(args, profile):
     from data_collection.collection.hand_common import load_hand_config
     from data_collection.collection.task_start import validate_task_start
     from data_collection.replay_actions import piper_model
+    from midas_hand_api.config import calibration_sha256
 
     profile = validate_task_start(profile)
     q = np.radians(vector(profile["arm"]["joints_deg"], 6, "task start joints"))
@@ -247,9 +249,11 @@ def validate_task_start_for_executor(args, profile):
     if len(invalid):
         raise ValueError("Task start outside SDK joint limits: " + ", ".join(f"J{i+1}" for i in invalid))
     config_path = Path(args.hand_config).expanduser()
-    actual_hash = hashlib.sha256(config_path.read_bytes()).hexdigest()
+    # Includes the homing file, so a start recorded before a rehome is refused.
+    actual_hash = calibration_sha256(config_path)
     if actual_hash != profile["hand"]["config_sha256"]:
-        raise ValueError("Task start hand calibration differs from --hand-config; use the configuration recorded with the task")
+        raise ValueError("Task start hand calibration differs from --hand-config (or the hand was "
+                         "rehomed since); record a new task start with this calibration")
     if not args.no_hand_start:
         config = load_hand_config(config_path, args.hand_port, MOTOR_IDS)
         target = task_hand_positions(profile)
@@ -369,6 +373,8 @@ class RobotIO:
         self.hand_state, self.hand_state_max_rad = args.hand_state, args.hand_state_max_rad
         self.hand_velocity, self.hand_acceleration = args.hand_velocity, args.hand_acceleration
         self.policy_hand_target = None  # unscaled policy hand target of the action just sent
+        # Set by dagger.HandOnlyTakeover (--dagger-hand-only): the operator has the hand, the policy only the arm.
+        self.hand_override = False
         self.hand_state_fallback = ()
         if args.arm_control == "joint":
             from inference.executor.joint_control import JointController
@@ -678,7 +684,9 @@ class RobotIO:
             self.commanded_pose = np.asarray(self.joint_control.fk(target), dtype=float)
         # Positions already use leader coordinates. Signs/offsets are applied
         # exactly once by the hand API, with no follower scaling or retargeting.
-        if writer is None:
+        if getattr(self, "hand_override", False):
+            pass  # --dagger-hand-only takeover: the operator drives the hand; drop the policy's target.
+        elif writer is None:
             self.hand.set_positions(action[6:], clip=True)
         else:
             writer.submit(action[6:])

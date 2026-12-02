@@ -31,6 +31,17 @@ from scripts.trimorph_api_test.joint_test import (
 
 
 class TwoJointConfigTests(unittest.TestCase):
+    def test_rejects_homing_sidecar_before_loading_hardware_defaults(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "fixture.homing.yaml"
+            path.write_text(yaml.safe_dump({
+                "homed_motor_ids": [0], "home_offsets": {0: 7.62},
+            }))
+            with mock.patch("scripts.trimorph_api_test.joint_test.HandConfig.load") as load:
+                with self.assertRaisesRegex(ValueError, "homing results sidecar"):
+                    _load_config(path)
+                load.assert_not_called()
+
     def _load_model(self, motor_model: str):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "fixture.yaml"
@@ -211,7 +222,7 @@ class TwoJointConfigTests(unittest.TestCase):
 
         self.assertEqual(config.motor_ids, tuple(range(13)))
 
-    def test_joint_home_preserves_unselected_offsets(self):
+    def test_joint_home_delegates_saving_to_sidecar_aware_homing(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "fixture.yaml"
             original_offsets = {motor_id: float(motor_id) for motor_id in range(13)}
@@ -234,6 +245,7 @@ class TwoJointConfigTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            original_text = path.read_text()
             config = _load_config(path, TEST_FINGER_MOTOR_IDS["thumb"])
             calibrated = replace(
                 config,
@@ -272,21 +284,14 @@ class TwoJointConfigTests(unittest.TestCase):
             ), mock.patch(
                 "scripts.trimorph_api_test.joint_test.home_hand",
                 return_value=calibrated,
-            ):
+            ) as home:
                 _run_home(args, config)
 
-            saved_offsets = yaml.safe_load(
-                path.read_text(encoding="utf-8")
-            )["home_offsets"]
-
-        self.assertEqual(
-            saved_offsets,
-            {
-                **original_offsets,
-                0: 100.0,
-                2: 102.0,
-            },
-        )
+            home.assert_called_once()
+            self.assertTrue(home.call_args.kwargs["save"])
+            self.assertEqual(home.call_args.kwargs["config_path"], path)
+            self.assertEqual(home.call_args.kwargs["joints"], [0, 2])
+            self.assertEqual(path.read_text(), original_text)
 
     def test_test_finger_accepts_each_motor_group(self):
         parser = _build_parser()

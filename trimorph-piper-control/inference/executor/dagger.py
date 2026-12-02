@@ -11,14 +11,28 @@ operator then finishes the episode; control never returns to the policy:
   compensation (gravity_comp.DragController, MIT torque) and the hand goes
   limp, so the operator moves both by hand.
 
+With --dagger-hand-only the takeover pedal toggles only the hand between the
+policy and the operator; the success/failure pedals still end the rollout. The
+policy keeps running and driving the arm, and its hand targets are dropped while
+the operator has the hand (HandOnlyTakeover). The hand follows the worn leader (teleop) or goes limp for
+the operator to move (kinesthetic); neither needs the Quest nor gravity
+compensation. The recorded actions are therefore the policy's arm (piper.csv)
+with the operator's hand (leader_hand.csv), labeled as any other takeover;
+metadata.json's dagger.hand_only says so.
+
 Each rollout is one raw episode in the collection layout
 (data_collection/DATASET_SPEC.md): postprocess_dataset.py --pose-source piper_fk
 converts it, and scripts/dagger/export_segments.py labels every frame policy,
 human or handoff for training (DAGGER_PLAN.md at the repository root).
 
+A status window (inference/executor/status_view.py; --no-dagger-status turns it
+off) shows who controls the robot now and a timeline of the current and recent
+rollouts, colored policy / takeover / handoff as the export will label them.
+
 Pedals (--pedal-keys TAKEOVER SUCCESS FAILURE, default a b c; find yours with
 python -m scripts.piper_api.foot_pedal):
-  takeover  at the start pose: start a rollout. During the policy: take over.
+  takeover  at the start pose: start a rollout. During the policy: take over
+            (with --dagger-hand-only: toggle the hand between operator and policy).
             During a teleop takeover: held = the arm follows the Quest.
   success   end the rollout as a success.
   failure   end the rollout as a failure; held --discard-hold-s: discard it.
@@ -36,6 +50,7 @@ import signal
 import sys
 import threading
 import time
+from collections import deque
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -44,6 +59,8 @@ from types import SimpleNamespace
 
 import numpy as np
 from scipy.spatial.transform import Rotation
+
+from inference.executor import status_view
 
 ROLES = ("takeover", "success", "failure")
 DEFAULT_PEDAL_KEYS = ("a", "b", "c")
@@ -109,6 +126,14 @@ def refresh_views(robot, camera, view):
     camera.preview()
     if view is not None:
         view.update(robot.eef_pose())
+
+
+def refresh_session(robot, session):
+    """refresh_views, plus the session's status window when it has one."""
+    refresh_views(robot, session.camera, session.view)
+    update_status = getattr(session, "update_status", None)
+    if update_status is not None:
+        update_status()
 
 
 def take_rows(rows, start_ns, end_ns, key="monotonic_ns"):
@@ -365,6 +390,7 @@ class Episode:
     intervals: list = field(default_factory=list)  # closed [start_ns, end_ns] human-controlled intervals
     open_interval: int | None = None
     takeover_ns: int | None = None
+    human_at_end: bool = False  # --dagger-hand-only: the operator still had the hand when the rollout ended
     teleop_commands: list = field(default_factory=list)
     tables: dict = field(default_factory=dict)  # file name -> (fields, rows)
 
@@ -385,7 +411,7 @@ class DaggerSession:
     DAGGER = True
 
     def __init__(self, args, robot, camera, pedals, takeover, *, video, follower, label_hand, log,
-                 quest=None, leader_hand=None):
+                 quest=None, leader_hand=None, status=None):
         self.args = args
         self.robot = robot
         self.camera = camera
@@ -400,6 +426,11 @@ class DaggerSession:
         self.quest = quest
         self.leader_hand = leader_hand
         self.view = None
+        self.status = status  # status_view.StatusWindow, or None
+        self.phase = "waiting"  # with no rollout running: waiting at the start, or returning to it
+        self.history = deque(maxlen=status_view.HISTORY)  # saved rollouts' timelines, newest first
+        # --dagger-hand-only: the takeover pedal hands over the hand only and the policy loop keeps the arm.
+        self.hand_only = bool(getattr(takeover, "hand_only", False))
         self.raw = Path(args.dagger).expanduser() / "raw"
         self.pending = []
         self.episode = None
@@ -411,16 +442,31 @@ class DaggerSession:
     def poll(self):
         pressed = self.pedals.poll()
         episode = self.episode
-        if (not pressed and episode is not None and self.args.episode_max_s
+        if self.hand_only:
+            if self.takeover.active:
+                self.takeover.check_error()
+            if "takeover" in pressed:
+                # Not returned: the policy loop must keep running the arm.
+                pressed = [role for role in pressed if role != "takeover"]
+                if episode is not None:
+                    if self.takeover.active:
+                        self.return_hand_to_policy()
+                    else:
+                        self.take_over_hand()
+        # --episode-max-s limits policy-only rollouts.
+        if (not pressed and episode is not None and episode.takeover_ns is None and self.args.episode_max_s
                 and time.monotonic() - episode.start_s > self.args.episode_max_s):
             pressed = ["timeout"]
         if pressed:
             self.pending = pressed
+        self.update_status()
         return pressed
 
     def wait_for_start(self, robot, camera, view=None, resume=False):
         """Hold at the start until the takeover pedal, then start recording a rollout."""
         self.view = view
+        self.phase = "waiting"
+        self.update_status(force=True)
         self.pedals.poll()  # Discard presses made while moving to the start.
         done = sum(self.counts[key] for key in OUTCOMES)
         print(f"At start ({done} saved: {self.counts['success']} success, {self.counts['failure']} failure, "
@@ -428,8 +474,10 @@ class DaggerSession:
               "Ctrl-C = quit.", flush=True)
         while "takeover" not in self.pedals.poll():
             refresh_views(robot, camera, view)
+            self.update_status()
             time.sleep(0.02)
         self.begin_episode()
+        self.update_status(force=True)
 
     def interrupt(self, args, robot, camera, view=None):
         """pause_at_start in DAgger mode: take over or end the rollout, save it, and start the next."""
@@ -444,6 +492,8 @@ class DaggerSession:
         else:
             outcome, reason = self.end_without_takeover(roles)
         self.finish_episode(outcome, reason)
+        self.phase = "returning"
+        self.update_status(force=True)
         robot.return_to_start(args)
         self.wait_for_start(robot, camera, view)
 
@@ -476,6 +526,56 @@ class DaggerSession:
         if self.episode is not None:
             self.episode.teleop_commands.append(row)
 
+    # -- status window -------------------------------------------------------
+
+    def update_status(self, force=False):
+        if self.status is not None:
+            self.status.update(self.status_snapshot, force)
+
+    def episode_spans(self, episode, end_ns):
+        """Who controlled the robot over [episode start, end_ns], labeled as the export labels frames."""
+        return status_view.control_spans(episode.start_ns, end_ns, takeover_ns=episode.takeover_ns,
+                                         intervals=episode.intervals, open_interval=episode.open_interval,
+                                         kind=self.takeover.kind, hand_only=self.hand_only)
+
+    def status_snapshot(self):
+        """What the status window shows (status_view.render)."""
+        kind = self.takeover.kind
+        snapshot = {"counts": dict(self.counts), "hand_only": self.hand_only, "history": list(self.history),
+                    "show_handoff": kind == "kinesthetic" and not self.hand_only}
+        episode = self.episode
+        if episode is None:
+            returning = self.phase == "returning"
+            snapshot.update(phase=self.phase, current=None,
+                            title="RETURNING TO START" if returning else "AT START",
+                            detail=("The arm and hand return to the start pose" if returning
+                                    else "Takeover pedal = start the next rollout  |  Ctrl-C = quit"))
+            return snapshot
+        now = time.monotonic_ns()
+        spans = self.episode_spans(episode, now)
+        label = spans[-1][0] if spans else "policy"
+        if label == "policy":
+            title = "POLICY RUNNING"
+            detail = (("Takeover pedal = take the hand" if self.hand_only else "Takeover pedal = take over")
+                      + "  |  success / failure pedal = end")
+        elif label == "handoff":
+            title = "TAKEOVER: HANDOFF"
+            detail = "Support the arm: the position hold is releasing; wait for active"
+        elif self.hand_only:
+            title = f"HAND TAKEOVER ({kind})"
+            detail = "Operator: hand  |  policy: arm  |  takeover pedal = hand back to the policy"
+        else:
+            title = f"TAKEOVER ({kind})"
+            if kind == "teleop":
+                detail = "Operator: arm + hand  |  clutch " + (
+                    "ENGAGED" if episode.open_interval is not None else "released: hold the takeover pedal to move")
+            else:
+                detail = "Operator: arm + hand  |  success / failure pedal = end"
+        snapshot.update(phase=label, title=title, detail=detail, episode=episode.index,
+                        elapsed_s=(now - episode.start_ns) / 1e9,
+                        current=status_view.relative_spans(spans, episode.start_ns))
+        return snapshot
+
     def take_over(self):
         episode = self.episode
         episode.takeover_ns = time.monotonic_ns()
@@ -483,10 +583,39 @@ class DaggerSession:
         self.event("takeover", self.takeover.kind)
         print(f"Pedal: TAKEOVER ({self.takeover.kind}) in episode {episode.index}; the policy is stopped. "
               "End with the success or failure pedal.", flush=True)
+        self.update_status(force=True)
         try:
             return self.takeover.run(self)
         finally:
             self.human_interval_end()
+
+    def take_over_hand(self):
+        """--dagger-hand-only takeover pedal: the operator gets the hand, the policy keeps the arm."""
+        episode = self.episode
+        self.human_interval_start()  # human from the pedal on: no handoff
+        if episode.takeover_ns is None:  # the first hand-over of the rollout
+            episode.takeover_ns = episode.open_interval
+            self.counts["takeover"] += 1
+        self.event("takeover", f"{self.takeover.kind} hand_only")
+        print(f"Pedal: HAND TAKEOVER ({self.takeover.kind}) in episode {episode.index}; the policy keeps the arm. "
+              "Takeover pedal = hand back to the policy; success or failure pedal = end.", flush=True)
+        self.takeover.start(self)
+        self.update_status(force=True)
+
+    def return_hand_to_policy(self):
+        """--dagger-hand-only takeover pedal during a hand takeover: the policy gets the hand back."""
+        self.human_interval_end()
+        self.takeover.stop(resume_policy=True)
+        self.event("policy_resume", "hand")
+        print(f"Pedal: the policy has the hand again in episode {self.episode.index}.", flush=True)
+        self.update_status(force=True)
+
+    def end_hand_takeover(self):
+        """The rollout ended during a hand takeover; return_to_start restores the hand."""
+        if self.hand_only and self.takeover.active:
+            self.human_interval_end()
+            self.takeover.stop()
+            self.event("hand_takeover_end")
 
     def end_without_takeover(self, roles):
         if "timeout" in roles:
@@ -496,7 +625,7 @@ class DaggerSession:
         outcome = end.update(roles)
         while outcome is None:
             time.sleep(0.02)
-            refresh_views(self.robot, self.camera, self.view)
+            refresh_session(self.robot, self)
             outcome = end.update(self.pedals.poll())
         return outcome, "pedal"
 
@@ -538,10 +667,14 @@ class DaggerSession:
         episode = self.episode
         if episode is None:
             return
+        episode.human_at_end = self.hand_only and self.takeover.active
+        self.end_hand_takeover()
         self.human_interval_end()
         self.event("end", f"{outcome} ({reason})" if reason else outcome)
         self.episode = None
         end_ns = time.monotonic_ns()
+        timeline = {"index": episode.index, "duration_s": (end_ns - episode.start_ns) / 1e9,
+                    "spans": status_view.relative_spans(self.episode_spans(episode, end_ns), episode.start_ns)}
         frames = self.video.end()
         follower_rows = self.follower.end()
         label_rows = follower_rows if self.label_hand is self.follower else self.label_hand.end()
@@ -561,6 +694,7 @@ class DaggerSession:
         if outcome == "discard":
             shutil.rmtree(episode.path, ignore_errors=True)
             self.counts["discard"] += 1
+            self.history.appendleft({**timeline, "outcome": "discard"})
             print(f"Episode {episode.index} discarded (failure pedal held).", flush=True)
             return
         streams = {"camera_frames": len(frames), "label_hand": len(label_rows), "piper": len(piper_rows)}
@@ -572,6 +706,7 @@ class DaggerSession:
                            piper_rows, policy_commands, events, chunks, quest_rows)
         if status == "complete":
             self.counts[outcome] += 1
+        self.history.appendleft({**timeline, "outcome": outcome if status == "complete" else "interrupted"})
         human_s = sum(end - start for start, end in episode.intervals) / 1e9
         takeover = (f"takeover after {(episode.takeover_ns - episode.start_ns) / 1e9:.1f} s, "
                     f"{human_s:.1f} s human-controlled" if episode.takeover_ns else "no takeover")
@@ -607,9 +742,22 @@ class DaggerSession:
                      state=np.stack([s for *_, s, _ in chunks]),
                      actions=np.concatenate([a for *_, a in chunks]),
                      chunk_cycle=np.concatenate([np.full(len(a), c) for c, *_, a in chunks]))
-        segments = [{"source": "policy", "start_ns": episode.start_ns, "end_ns": episode.takeover_ns or end_ns}]
-        if episode.takeover_ns:
-            segments.append({"source": "human", "start_ns": episode.takeover_ns, "end_ns": end_ns})
+        if self.hand_only:
+            # Control alternates: the takeover pedal toggles the hand, one human interval per hand-over.
+            segments, cursor = [], episode.start_ns
+            for start, stop in episode.intervals:
+                if start > cursor:
+                    segments.append({"source": "policy", "start_ns": cursor, "end_ns": start})
+                segments.append({"source": "human", "start_ns": start, "end_ns": stop})
+                cursor = stop
+            if episode.human_at_end:
+                segments[-1]["end_ns"] = end_ns
+            elif end_ns > cursor or not segments:
+                segments.append({"source": "policy", "start_ns": cursor, "end_ns": end_ns})
+        else:
+            segments = [{"source": "policy", "start_ns": episode.start_ns, "end_ns": episode.takeover_ns or end_ns}]
+            if episode.takeover_ns:
+                segments.append({"source": "human", "start_ns": episode.takeover_ns, "end_ns": end_ns})
         metadata = {
             "status": status,
             "stop_reason": f"{outcome} ({reason})" if reason else outcome,
@@ -628,7 +776,8 @@ class DaggerSession:
                      "follower": hand_metadata(args.hand_config, args.hand_port),
                      "leader": (hand_metadata(args.leader_config, args.leader_port)
                                 if args.takeover == "teleop" else None)},
-            "piper": {"mode": f"executor_dagger_{args.takeover}", "pose": "firmware_flange_pose",
+            "piper": {"mode": f"executor_dagger_{'hand_only_' if self.hand_only else ''}{args.takeover}",
+                      "pose": "firmware_flange_pose",
                       "pose_clock": "joint_rx_monotonic_ns", "training_pose_source": "piper_fk",
                       "firmware": args.piper_firmware},
             "camera": {"width": args.cam_width, "height": args.cam_height, "fps": args.cam_fps,
@@ -637,6 +786,8 @@ class DaggerSession:
             "dagger": {
                 "round": args.dagger_round,
                 "takeover": args.takeover,
+                # True: a takeover handed the operator the hand only; the arm stayed under the policy.
+                "hand_only": self.hand_only,
                 "outcome": outcome,
                 "reason": reason,
                 "policy": getattr(self.log, "policy", None),
@@ -671,6 +822,10 @@ class DaggerSession:
             if self.episode is not None:
                 self.finish_episode("interrupted", "executor stopped")
         finally:
+            if self.hand_only:
+                self.takeover.stop()
+            if self.status is not None:
+                self.status.close()
             for part in (self.follower, None if self.label_hand is self.follower else self.label_hand):
                 if part is not None:
                     part.stop()
@@ -685,8 +840,11 @@ class DaggerSession:
 
 
 def hand_metadata(path, port):
+    from midas_hand_api.config import calibration_sha256
+
     path = Path(path).expanduser()
-    return {"config_path": str(path.resolve()), "config_sha256": sha256(path) if path.is_file() else None,
+    return {"config_path": str(path.resolve()),
+            "config_sha256": calibration_sha256(path) if path.is_file() else None,
             "port": str(port)}
 
 
@@ -867,7 +1025,7 @@ class TeleopTakeover:
                                                                "rot_err_deg")},
                 })
                 if now >= next_view:
-                    refresh_views(robot, session.camera, session.view)
+                    refresh_session(robot, session)
                     next_view = now + VIEW_REFRESH_S
                 next_tick += dt
                 remaining = next_tick - time.monotonic()
@@ -877,6 +1035,124 @@ class TeleopTakeover:
                     next_tick = time.monotonic()
         finally:
             session.event("teleop_end")
+
+
+# ---------------------------------------------------------------------------
+# Hand-only takeover
+
+
+class HandOnlyTakeover:
+    """--dagger-hand-only: the policy keeps the arm; the operator takes over only the hand.
+
+    Unlike the other takeovers this does not run in place of the policy:
+    DaggerSession.poll() starts it from the policy loop, which keeps running,
+    and RobotIO.apply_action drops the policy's hand targets while
+    robot.hand_override is set. The takeover pedal toggles the hand between the
+    operator and the policy (one human interval per hand-over); only the success
+    or failure pedal ends the rollout, as for a policy-only one.
+
+    - teleop: the follower hand follows the worn leader at --teleop-hz, blended
+      from the policy's last hand target over --takeover-hand-ramp-s, as in a
+      full teleop takeover. A stale leader keeps the follower's last target.
+    - kinesthetic: the hand goes limp (torque off) and the operator moves the
+      fingers; return_to_start restores torque.
+    """
+
+    hand_only = True
+
+    def __init__(self, args, robot, leader=None):
+        if args.takeover == "teleop" and leader is None:
+            raise ValueError("A hand-only teleop takeover needs the leader hand sampler")
+        self.args = args
+        self.robot = robot
+        self.leader = leader
+        self.kind = args.takeover
+        self.active = False
+        self.thread = None
+        self.stop_event = threading.Event()
+        self.error = None
+
+    def describe(self):
+        settings = {"hand_only": True, "arm": "policy", "hand": "leader" if self.kind == "teleop" else "limp"}
+        if self.kind == "teleop":
+            settings.update(hand_ramp_s=self.args.takeover_hand_ramp_s, hz=self.args.teleop_hz,
+                            leader_timeout_s=LEADER_TIMEOUT_S)
+        return settings
+
+    def start(self, session):
+        """Take the hand from the policy; called on the policy loop's thread, between actions."""
+        robot = self.robot
+        robot.hand_override = True  # apply_action stops sending the policy's hand targets
+        self.active = True
+        if self.kind == "teleop":
+            self.error = None
+            self.stop_event.clear()
+            self.thread = threading.Thread(target=self.follow_leader, name="dagger-hand-only", daemon=True)
+            self.thread.start()
+            session.event("hand_follows_leader")
+        else:
+            robot.hand_writer.pause()
+            with robot.hand_writer.lock:
+                robot.hand.disable_torque()
+            session.event("hand_limp")
+
+    def follow_leader(self):
+        args, writer = self.args, self.robot.hand_writer
+        period = 1.0 / args.teleop_hz
+        hand_from = writer.target
+        if hand_from is None and self.leader.latest is not None:
+            hand_from = self.leader.latest[1]
+        t0 = next_tick = time.monotonic()
+        warned = False
+        try:
+            while not self.stop_event.is_set():
+                now = time.monotonic()
+                leader = self.leader.latest
+                if leader is not None and (time.monotonic_ns() - leader[0]) / 1e9 <= LEADER_TIMEOUT_S:
+                    target = leader[1]
+                    if hand_from is not None and args.takeover_hand_ramp_s > 0:
+                        alpha = min(1.0, (now - t0) / args.takeover_hand_ramp_s)
+                        target = hand_from + alpha * (leader[1] - hand_from)
+                    writer.submit(target)
+                    warned = False
+                elif not warned:
+                    print("WARNING: no fresh leader hand reading; the follower keeps its last target.", flush=True)
+                    warned = True
+                next_tick += period
+                remaining = next_tick - time.monotonic()
+                if remaining <= 0:
+                    next_tick, remaining = time.monotonic(), 0.0
+                self.stop_event.wait(remaining)
+        except Exception as exc:
+            self.error = exc
+
+    def check_error(self):
+        if self.error is not None:
+            raise RuntimeError("Hand-only takeover: following the leader failed") from self.error
+
+    def stop(self, resume_policy=False):
+        """End the operator's control of the hand.
+
+        resume_policy (the takeover pedal toggled back mid-rollout): a limp hand
+        regains torque holding its measured pose, so the policy's next hand target
+        moves it from there; a leader-following hand already holds its last target.
+        Otherwise (the rollout ended) return_to_start restores the hand.
+        """
+        if not self.active:
+            return
+        self.active = False
+        self.stop_event.set()
+        if self.thread is not None:
+            self.thread.join(timeout=1.0)
+            self.thread = None
+        if resume_policy and self.kind == "kinesthetic":
+            robot, writer = self.robot, self.robot.hand_writer
+            with writer.lock:
+                measured = np.asarray(robot.hand.read_pos(), dtype=float)
+                robot.hand.set_positions(measured, clip=True)
+                robot.hand.enable_torque()
+                writer.submit(measured)
+        self.robot.hand_override = False
 
 
 # ---------------------------------------------------------------------------
@@ -1224,7 +1500,7 @@ class KinestheticTakeover:
                     if (outcome is not None or abort is not None) and now - hold_since >= self.plan.config.hold_ramp_s:
                         break
                 if now >= next_view:
-                    refresh_views(robot, session.camera, session.view)
+                    refresh_session(robot, session)
                     next_view = now + VIEW_REFRESH_S
                 next_tick += period
                 remaining = next_tick - time.monotonic()
@@ -1273,6 +1549,13 @@ def add_arguments(parser):
                             "rest of the episode to the operator (inference/executor/dagger.py)")
     group.add_argument("--takeover", choices=TAKEOVER_MODES,
                        help="With --dagger: defaults to kinesthetic (gravity comp); teleop needs leader/Quest options")
+    group.add_argument("--dagger-hand-only", action="store_true",
+                       help="The takeover pedal toggles only the hand between the policy and the operator (teleop: "
+                            "leader TriMI; kinesthetic: limp); the policy keeps driving the arm and the success/"
+                            "failure pedals end the rollout. Needs no Quest or gravity compensation")
+    group.add_argument("--dagger-status", action=argparse.BooleanOptionalAction, default=True,
+                       help="Show a window with who controls the robot (policy or takeover) and a colored timeline "
+                            "of the current and recent rollouts (default on; --no-dagger-status for none)")
     group.add_argument("--dagger-round", type=int, default=None, help="DAgger round number saved with each episode")
     group.add_argument("--pedal-keys", nargs=3, default=list(DEFAULT_PEDAL_KEYS),
                        metavar=("TAKEOVER", "SUCCESS", "FAILURE"),
@@ -1291,7 +1574,9 @@ def add_arguments(parser):
     teleop.add_argument("--leader-port", help="Serial port of the worn leader TriMI")
     teleop.add_argument("--leader-config", type=Path, help="Leader TriMI YAML (the one the base dataset used)")
     teleop.add_argument("--leader-hz", type=float, default=100.0, help="Leader read rate (default: %(default)s)")
-    teleop.add_argument("--teleop-hz", type=float, default=60.0, help="Arm teleop command rate (default: %(default)s)")
+    teleop.add_argument("--teleop-hz", type=float, default=60.0,
+                        help="Arm teleop command rate; with --dagger-hand-only the leader-to-follower hand rate "
+                             "(default: %(default)s)")
     teleop.add_argument("--teleop-scale", type=float, default=1.0, help="Robot mm per Quest mm")
     teleop.add_argument("--teleop-position-only", action="store_true", help="Do not follow the controller rotation")
     teleop.add_argument("--teleop-max-offset-mm", type=float, default=300.0,
@@ -1337,7 +1622,8 @@ def apply_defaults(args, argv):
     from data_collection.collection import config as defaults
     if args.dagger is not None:
         args.takeover = args.takeover or "kinesthetic"
-    kinesthetic = args.dagger is not None and args.takeover == "kinesthetic"
+    # A hand-only takeover leaves the arm to the policy: no gravity compensation.
+    kinesthetic = args.dagger is not None and args.takeover == "kinesthetic" and not args.dagger_hand_only
     if args.allow_underpowered is None:
         args.allow_underpowered = kinesthetic and defaults.DAGGER_ALLOW_UNDERPOWERED
     if args.gravity_force is None:
@@ -1346,6 +1632,8 @@ def apply_defaults(args, argv):
 
 def check_arguments(parser, args):
     if args.dagger is None:
+        if args.dagger_hand_only:
+            parser.error("--dagger-hand-only needs --dagger")
         return
     if args.takeover is None:
         parser.error("--dagger needs --takeover teleop or --takeover kinesthetic")
@@ -1361,11 +1649,13 @@ def check_arguments(parser, args):
         parser.error(str(exc))
     positive = ["discard_hold_s", "dagger_hand_hz"]
     if args.takeover == "teleop":
-        missing = [flag for flag, value in (("--teleop-calibration", args.teleop_calibration),
-                                            ("--leader-port", args.leader_port),
-                                            ("--leader-config", args.leader_config)) if value is None]
+        required = [("--leader-port", args.leader_port), ("--leader-config", args.leader_config)]
+        if not args.dagger_hand_only:  # A hand-only takeover leaves the arm to the policy: no Quest.
+            required.insert(0, ("--teleop-calibration", args.teleop_calibration))
+        missing = [flag for flag, value in required if value is None]
         if missing:
-            parser.error(f"--takeover teleop needs {', '.join(missing)}")
+            parser.error(f"--takeover teleop{' --dagger-hand-only' if args.dagger_hand_only else ''} "
+                         f"needs {', '.join(missing)}")
         positive += ["leader_hz", "teleop_hz", "teleop_scale", "teleop_max_offset_mm", "teleop_max_rotation_deg",
                      "teleop_max_speed_mm_s", "teleop_max_angular_speed_deg_s", "quest_timeout_s", "quest_jump_mm",
                      "max_tracking_error_mm"]
@@ -1374,6 +1664,9 @@ def check_arguments(parser, args):
         if args.takeover_hand_ramp_s < 0 or args.tracking_lag_s < 0 or args.tracking_error_hold_s < 0:
             parser.error("--takeover-hand-ramp-s, --tracking-lag-s and --tracking-error-hold-s must be >= 0")
     else:
+        if args.dagger_hand_only and args.kinesthetic_hand != "limp":
+            parser.error("--dagger-hand-only --takeover kinesthetic needs --kinesthetic-hand limp: "
+                         "with hold nobody would move the hand")
         positive.append("kinesthetic_rate_hz")
         if args.kinesthetic_ramp_in_s < 1:
             parser.error("--kinesthetic-ramp-in-s must be at least 1 (gravity_comp's DragConfig rule)")
@@ -1396,6 +1689,8 @@ def start_joints_deg(args):
 
 def prepare(args):
     """Load what the takeover needs before any hardware moves, so a bad calibration fails early."""
+    if args.dagger_hand_only:
+        return {}  # The arm stays under the policy: no Quest or gravity calibration.
     if args.takeover == "teleop":
         return {"calibration": json.loads(Path(args.teleop_calibration).expanduser().read_text())}
     return {"kinesthetic": prepare_kinesthetic(args)}
@@ -1415,7 +1710,8 @@ def create_session(args, prepared, robot, camera, pedals, log):
 
     if robot.piper_log is None:
         raise RuntimeError("--dagger needs the Piper feedback log")
-    if args.takeover == "kinesthetic":
+    hand_only = args.dagger_hand_only
+    if args.takeover == "kinesthetic" and not hand_only:
         warning = start_sag_warning(prepared["kinesthetic"], start_joints_deg(args))
         if warning:
             print(f"WARNING: {warning}", flush=True)
@@ -1425,19 +1721,27 @@ def create_session(args, prepared, robot, camera, pedals, log):
         follower = HandSampler(robot.hand.read_pos, args.dagger_hand_hz, "follower", lock=robot.hand_writer.lock,
                                target=lambda: robot.hand_writer.target)
         if args.takeover == "teleop":
-            from scripts.teleop.quest_teleop import QuestStream
-
             leader_hand = open_leader_hand(args)
             leader = HandSampler(leader_hand.read_pos, args.leader_hz, "leader")
-            quest = QuestStream(args.quest_host, args.quest_port)
-            takeover = TeleopTakeover(args, robot, leader, quest, prepared["calibration"],
-                                      calibration_path=args.teleop_calibration)
+            if hand_only:
+                takeover = HandOnlyTakeover(args, robot, leader)
+            else:
+                from scripts.teleop.quest_teleop import QuestStream
+
+                quest = QuestStream(args.quest_host, args.quest_port)
+                takeover = TeleopTakeover(args, robot, leader, quest, prepared["calibration"],
+                                          calibration_path=args.teleop_calibration)
             label_hand = leader
+        elif hand_only:
+            takeover = HandOnlyTakeover(args, robot)
+            label_hand = follower
         else:
             takeover = KinestheticTakeover(args, robot, prepared["kinesthetic"])
             label_hand = follower
+        # Beside the wrist camera window (--show), which otherwise opens on top of it.
+        status = status_view.StatusWindow.open(beside=getattr(camera, "window", None)) if args.dagger_status else None
         return DaggerSession(args, robot, camera, pedals, takeover, video=video, follower=follower,
-                             label_hand=label_hand, log=log, quest=quest, leader_hand=leader_hand)
+                             label_hand=label_hand, log=log, quest=quest, leader_hand=leader_hand, status=status)
     except BaseException:
         for part in (follower, leader, quest):
             if part is not None:

@@ -99,6 +99,37 @@ DAGGER_GRAVITY_FORCE = True
 # data_trimorph_unscrew_cap_0 (Vicon poses, one start group), median flange
 # (229, -249, 130) mm, mean Euler xyz (163, -1, 84) deg; starts spread ~20 mm / ~6 deg.
 PIPER_START_JOINTS_DEG = {
+    # data_trimorph_multiobject_new: equal-weight first synchronized starts of
+    # 200 episodes (000000..000200, no 000064). Mean XYZ mm
+    # (140.085599, -3.505010, 225.264334); SO(3) mean Euler xyz deg
+    # (105.541389, 11.549198, 90.839863). Bounded SDK MDH IK seeded from
+    # mean measured joints; joint/wrist margins pass, Jacobian sigma=0.006660.
+    # Reproduce with scripts/dataset/analyze_multiobject_new_start.py.
+    "home_multiobject_new": (0.099464, 42.744976, -10.841010, 11.517608, -11.904783, 67.391223),
+    # data_trimorph_multiobject10: mean first synchronized EEF XYZ of all 206
+    # episodes, equal weights; SO(3) orientation mean. XYZ (87.508437, 7.468888,
+    # 276.180863) mm; Euler xyz (109.082122, 73.471087, 111.557653) deg.
+    # Bounded SDK MDH IK, seeded by mean measured joints. Joint/wrist margins
+    # pass; Jacobian sigma=0.002502 is below replay's 0.005 threshold.
+    # Reproduce with scripts/dataset/analyze_multiobject10_start.py.
+    # "home_multiobject10": (-39.024849, 19.404507, -16.567134, 79.771604, 42.848988, -65.333488),
+    # Captured from receive-only can0 joint feedback, 2026-12-01 12:04:29 PST.
+    # Median of 400 coherent snapshots over 2 s; all six joints stationary.
+    # J1..J6 degrees (CAN millidegrees divided by 1000).
+    # "home_multiobject10": (6.956, 61.969, -66.645, -9.269, 37.576, 7.497),
+    # Captured pose shifted +10 mm along Piper base Y, orientation fixed.
+    # SDK MDH IK; flange XYZ mm (224.556374, 28.392497, 412.356093).
+    # "home_multiobject10": (10.844404, 62.271478, -66.825829, -14.768425, 38.256227, 13.642003),
+    # Shifted another +10 mm along Piper base Y (+20 mm from captured pose).
+    # Orientation fixed; SDK MDH IK; flange XYZ mm (224.556376, 38.392494, 412.356095).
+    # "home_multiobject10": (14.634411, 62.702724, -67.086790, -19.907216, 39.208841, 19.427840),
+    # Measured first synchronized arm joints of multiobject10 episode 000156,
+    # closest to the 206 starts' per-joint median after IQR scaling.
+    # Flange (81.723, 8.060, 272.004) mm; 7.16 mm / 2.23 deg from the mean start.
+    # Near-singular: J5=9.664 deg (<10 deg replay margin), sigma=0.000963
+    # (<0.005 replay threshold). No hardware/collision validation.
+    # Reproduce with scripts/dataset/select_multiobject10_start.py.
+    "home_multiobject10": (2.405, 17.611, -15.874, 17.614, 9.664, -2.151),
     # data_trimorph_multiobject8: mean first synchronized Piper EEF pose of all
     # 149 episodes, equal weights; SO(3) orientation mean. XYZ mm
     # (85.251423, 3.499960, 275.492710); Euler xyz deg (115.937128, 68.656614,
@@ -179,6 +210,26 @@ PIPER_START_JOINTS_DEG = {
 }
 # Median first processed_encoder_t row (motors 0..12, leader radians) of the same episodes.
 HAND_START_POSITIONS_RAD = {
+    # Same 200 starts, motors 1..12 converted from each saved calibration into
+    # current xl330_test_config.yaml + homing sidecar. Motor 7 mean +0.258146
+    # clipped to -0.01 rad. Motor 0 uses only the latest calibration epoch
+    # (144 starts, 000056..000200): current-calibration mean -0.055511 rad.
+    # Earlier motor 0 counts cross a calibration/raw-turn-frame discontinuity;
+    # they cannot establish a physical mean in the current homing frame.
+    # Current calibration SHA256 and per-epoch drift: output/multiobject_new_start_analysis/statistics.json.
+    "home_multiobject_new": (-6.32, 0.095402, 1.976935, -1.102760, -0.058483,
+                             -0.367526, -0.129413, -0.010000, -0.186448, 0.064198,
+                             -0.032313, -0.169835, -0.097058),
+    # Same 206 episodes; motors 1..12 retain the calibration-converted means.
+    # Motor 7 clipped from +0.239815 to its upper limit -0.01 rad.
+    # Motor 0 uses the recorded mean calibrated start (-0.055462 rad), near
+    # the measured post-rehome start (-0.049 rad, 20261201_114343). Its old
+    # -2.459209 target predates rehoming and is invalid in position mode with
+    # the new 1.346835 rad offset (negative raw goal). Physical grip alignment
+    # across homings still needs validation; do not reuse old raw turn counts.
+    "home_multiobject10": (-0.055462, -0.060616, 1.813399, -1.134477, -0.022459,
+                           -0.705855, -0.085719, -0.010000, -0.337237, 0.116910,
+                           -0.120797, -0.232577, -0.068612),
     # Mean first synchronized hand sample of the same 149 multiobject8 episodes,
     # motors 0..12, radians; converted to current xl330_new_hand_transparent.yaml.
     # Motor 0 offset changed 5.406 -> 4.476835554808013: recorded mean -0.983708

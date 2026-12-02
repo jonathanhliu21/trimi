@@ -104,6 +104,7 @@ def _sha256_or_none(path: Path | None) -> str | None:
 
 def _hand_metadata(path: Path, port: str) -> dict[str, Any]:
     from midas_hand_api import HandConfig
+    from midas_hand_api.config import calibration_sha256
 
     hand_config = HandConfig.load(path)
     motor_ids = [int(motor_id) for motor_id in hand_config.motor_ids]
@@ -113,7 +114,9 @@ def _hand_metadata(path: Path, port: str) -> dict[str, Any]:
 
     return {
         "config_path": str(path.resolve()),
-        "config_sha256": _sha256(path),
+        # Covers the homing file too, so a rehome changes it.
+        "config_sha256": calibration_sha256(path),
+        "home_offsets_file": hand_config.home_offsets_file,
         "port": port,
         "motor_model": hand_config.motor_model,
         "expected_model_number": hand_config.expected_model_number,

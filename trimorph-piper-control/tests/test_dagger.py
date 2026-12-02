@@ -8,6 +8,7 @@ import signal
 import socket
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -17,8 +18,8 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from inference import protocol
-from inference.executor import dagger
-from inference.executor.executor import FakeCamera, FakeRobot, RunLog, parse_args, run, run_rtc
+from inference.executor import dagger, status_view
+from inference.executor.executor import FakeCamera, FakeRobot, RobotIO, RunLog, parse_args, run, run_rtc
 from scripts.piper_api.foot_pedal import EV_KEY, INPUT_EVENT_STRUCT, KEY_PRESS, KEY_RELEASE, FootPedalTrigger
 
 GRAVITY_COMP_REPO = Path.home() / "workspace" / "midas-piper-control"
@@ -210,6 +211,25 @@ class ArgumentTests(unittest.TestCase):
             self.assertFalse(teleop.teleop_position_only)
             self.assertIsNone(parse_args(["--predictor", "h"]).dagger)
 
+    def test_hand_only_options(self):
+        with tempfile.TemporaryDirectory() as root:
+            for bad in (["--dagger-hand-only"],
+                        ["--dagger", root, "--dagger-hand-only", "--takeover", "teleop"],
+                        ["--dagger", root, "--dagger-hand-only", "--kinesthetic-hand", "hold"]):
+                with self.subTest(bad=bad), contextlib.redirect_stderr(io.StringIO()), \
+                        self.assertRaises(SystemExit):
+                    parse_args(["--predictor", "h", *bad])
+            # Teleop hand-only needs the leader but no Quest calibration.
+            teleop = parse_args(["--predictor", "h", "--dagger", root, "--dagger-hand-only", "--takeover", "teleop",
+                                 "--leader-port", "/dev/x", "--leader-config", "leader.yaml"])
+            self.assertEqual(dagger.prepare(teleop), {})
+            # Kinesthetic hand-only leaves the arm to the policy: no gravity defaults, no calibration.
+            kinesthetic = parse_args(["--predictor", "h", "--dagger", root, "--dagger-hand-only"])
+            self.assertEqual(kinesthetic.takeover, "kinesthetic")
+            self.assertFalse(kinesthetic.allow_underpowered)
+            self.assertEqual(dagger.prepare(kinesthetic), {})
+            self.assertFalse(parse_args(["--predictor", "h", "--dagger", root]).dagger_hand_only)
+
     def test_minimal_dagger_defaults_and_explicit_overrides(self):
         args = parse_args(["--predictor", "h", "--dagger", "round1"])
         self.assertEqual(args.takeover, "kinesthetic")
@@ -355,6 +375,103 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(send_obs.call_args_list[2].kwargs["rtc"]["prev_chunk"].shape, (0, 19))
         self.assertEqual(self.episode(0)[1]["dagger"]["outcome"], "success")
 
+    def test_hand_only_pedal_toggles_the_hand_while_the_policy_keeps_the_arm(self):
+        robot = DaggerFakeRobot()
+        robot.hand = Mock(read_pos=Mock(return_value=np.full(13, 0.2)))
+        robot.hand_writer = Mock(target=None, lock=threading.RLock())
+        robot.hand_override = False
+        # Polls: start (discard, press) | run: discard, cycle 0 top, its 3 actions: takeover (hand to the
+        # operator), takeover (back to the policy), takeover (to the operator) | cycle 1 top, action 0,
+        # action 1 = success | next start (discard, press).
+        pedals = ScriptedPedals([[], ["takeover"], [], [], ["takeover"], ["takeover"], ["takeover"], [], [],
+                                 ["success"], [], ["takeover"]])
+        args = dagger_args(self.root, "--takeover", "kinesthetic", "--dagger-hand-only", hz=1000.0, max_cycles=2)
+        session = make_session(self.root, robot, pedals, dagger.HandOnlyTakeover(args, robot), args=args)
+        override = []
+        apply = robot.apply_action
+        robot.apply_action = lambda action: (override.append(robot.hand_override), apply(action))[1]
+        chunk = np.zeros((3, 19))
+        with patch("inference.executor.executor.protocol.send_obs"), \
+             patch("inference.executor.executor.protocol.recv_action",
+                   side_effect=[(0, chunk, {}), (1, chunk, {})]), \
+             patch("inference.executor.executor.time.sleep"), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            session.wait_for_start(robot, FakeCamera())
+            run(args, robot, FakeCamera(), Mock(), session, None, session.log)
+            session.close()
+        # Every action runs: the takeover pedal never stops the policy.
+        self.assertEqual(robot.applied, 3 + 1)
+        self.assertEqual(override, [True, False, True, True])
+        self.assertFalse(robot.hand_override)
+        self.assertEqual(robot.hand.disable_torque.call_count, 2)
+        robot.hand.enable_torque.assert_called_once()  # toggled back: hold the measured pose with torque
+        robot.hand_writer.submit.assert_called_once()
+        np.testing.assert_array_equal(robot.hand_writer.submit.call_args.args[0], np.full(13, 0.2))
+        self.assertEqual(robot.returns, 1)
+        self.assertEqual(session.counts["takeover"], 1)  # rollouts with a takeover
+        path, metadata = self.episode(0)
+        info = metadata["dagger"]
+        self.assertEqual((metadata["status"], info["outcome"], info["hand_only"]), ("complete", "success", True))
+        self.assertEqual(metadata["piper"]["mode"], "executor_dagger_hand_only_kinesthetic")
+        self.assertEqual(info["takeover_settings"], {"hand_only": True, "arm": "policy", "hand": "limp"})
+        self.assertEqual(len(info["human_intervals"]), 2)
+        self.assertEqual(info["takeover_ns"], info["human_intervals"][0][0])
+        self.assertEqual([s["source"] for s in info["segments"]], ["policy", "human", "policy", "human"])
+        self.assertEqual(info["segments"][-1]["end_ns"], metadata["stopped_monotonic_ns"])
+        self.assertEqual([s["start_ns"] for s in info["segments"] if s["source"] == "human"],
+                         [start for start, _ in info["human_intervals"]])
+        events = [row["event"] for row in read_csv(path / "events.csv")]
+        for name in ("takeover", "hand_limp", "policy_resume", "hand_takeover_end"):
+            self.assertIn(name, events)
+        self.assertEqual(len(read_csv(path / "commands.csv")), 4)
+        _, second = self.episode(1)
+        self.assertEqual((second["status"], second["dagger"]["hand_only"]), ("interrupted", True))
+        self.assertEqual([s["source"] for s in second["dagger"]["segments"]], ["policy"])
+        self.assertIn("HAND TAKEOVER", output.getvalue())
+
+    def test_hand_only_rollout_has_no_episode_time_limit_after_a_takeover(self):
+        robot = DaggerFakeRobot()
+        robot.hand = Mock(read_pos=Mock(return_value=np.zeros(13)))
+        robot.hand_writer = Mock(target=None, lock=threading.RLock())
+        pedals = ScriptedPedals([[], ["takeover"], ["takeover"], [], ["takeover"]])
+        args = dagger_args(self.root, "--takeover", "kinesthetic", "--dagger-hand-only", episode_max_s=1.0)
+        session = make_session(self.root, robot, pedals, dagger.HandOnlyTakeover(args, robot), args=args)
+        with contextlib.redirect_stdout(io.StringIO()):
+            session.wait_for_start(robot, FakeCamera())
+            session.episode.start_s -= 2.0
+            self.assertEqual(session.poll(), [])  # hand to the operator: no timeout
+            self.assertEqual(session.poll(), [])
+            self.assertEqual(session.poll(), [])  # hand back to the policy: still none
+            session.close()
+        self.assertEqual(self.episode(0)[1]["dagger"]["reason"], "executor stopped")
+
+    def test_hand_only_teleop_follows_the_leader_until_toggled_back(self):
+        args = dagger_args(self.root, "--takeover", "teleop", "--dagger-hand-only", "--leader-port", "/dev/x",
+                           "--leader-config", "leader.yaml", teleop_hz=1000.0, takeover_hand_ramp_s=0.0)
+        robot = SimpleNamespace(hand_writer=Mock(target=None), hand_override=False)
+        takeover = dagger.HandOnlyTakeover(args, robot, FakeSampler(0.5))
+        self.assertEqual(takeover.describe()["hand"], "leader")
+        takeover.start(Mock())
+        self.assertTrue(robot.hand_override)
+        deadline = time.monotonic() + 2.0
+        while not robot.hand_writer.submit.called and time.monotonic() < deadline:
+            time.sleep(0.005)
+        takeover.stop(resume_policy=True)
+        takeover.check_error()
+        np.testing.assert_array_equal(robot.hand_writer.submit.call_args.args[0], np.full(13, 0.5))
+        self.assertFalse(robot.hand_override)
+        self.assertIsNone(takeover.thread)
+
+    def test_hand_override_drops_only_the_policy_hand_target(self):
+        robot = RobotIO.__new__(RobotIO)
+        robot.joint_control, robot.piper, robot.hand_writer = None, Mock(), Mock()
+        for override in (False, True):
+            robot.hand_override = override
+            robot.hand_writer.submit.reset_mock()
+            robot.apply_action(np.zeros(19))
+            self.assertEqual(robot.hand_writer.submit.called, not override)
+        self.assertEqual(robot.piper.move_eef.call_count, 2)  # the arm follows the policy either way
+
     def test_policy_only_rollouts_end_by_pedal_or_timeout_and_held_failure_discards(self):
         held = {}
         robot = DaggerFakeRobot()
@@ -391,6 +508,107 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in (self.root / "raw").iterdir()),
                          ["episode_000000", "episode_000001", "episode_000002", "episode_000003"])
         self.assertEqual(self.episode(3)[1]["status"], "interrupted")
+
+
+class StatusViewTests(unittest.TestCase):
+    def test_spans_follow_the_export_labels(self):
+        spans = status_view.control_spans
+        self.assertEqual(spans(0, 10), [("policy", 0, 10)])
+        # Kinesthetic: handoff from the pedal until "active", then human to the end (freeze included).
+        self.assertEqual(spans(0, 10, takeover_ns=4, intervals=[[6, 8]]),
+                         [("policy", 0, 4), ("handoff", 4, 6), ("human", 6, 10)])
+        self.assertEqual(spans(0, 10, takeover_ns=4), [("policy", 0, 4), ("handoff", 4, 10)])
+        # Teleop: human from the pedal on, clutch released or not.
+        self.assertEqual(spans(0, 10, takeover_ns=4, intervals=[[5, 6]], kind="teleop"),
+                         [("policy", 0, 4), ("human", 4, 10)])
+        # Hand-only: the takeover pedal toggles, one human span per interval, the open one to the end.
+        self.assertEqual(spans(0, 10, takeover_ns=2, intervals=[[2, 4]], open_interval=7, hand_only=True),
+                         [("policy", 0, 2), ("human", 2, 4), ("policy", 4, 7), ("human", 7, 10)])
+        self.assertEqual(status_view.relative_spans([("policy", 1_000_000_000, 3_000_000_000)], 1_000_000_000),
+                         [("policy", 0.0, 2.0)])
+
+    def test_render_colors_the_current_rollout_and_the_history(self):
+        snapshot = {"phase": "human", "title": "HAND TAKEOVER (teleop)", "detail": "d", "episode": 3,
+                    "elapsed_s": 10.0, "counts": {"success": 1}, "hand_only": True, "show_handoff": False,
+                    "current": [("policy", 0.0, 5.0), ("human", 5.0, 10.0)],
+                    "history": [{"index": 2, "outcome": "success", "duration_s": 10.0,
+                                 "spans": [("policy", 0.0, 8.0), ("handoff", 8.0, 9.0), ("human", 9.0, 10.0)]}]}
+        image = status_view.render(snapshot)
+        self.assertEqual(image.dtype, np.uint8)
+        self.assertEqual(tuple(image[10, 10]), status_view.COLORS["human"])  # the banner: takeover
+        top, x0, x1 = status_view.BANNER_H + 76, status_view.LABEL_W, status_view.WIDTH - 24
+        mid = top + status_view.ROW_H // 2
+        at = lambda row, seconds: tuple(image[mid + row * status_view.ROW_H, x0 + int((x1 - x0) * seconds / 10.0)])
+        self.assertEqual(at(0, 2.0), status_view.COLORS["policy"])
+        self.assertEqual(at(0, 7.0), status_view.COLORS["human"])
+        self.assertEqual(at(1, 8.5), status_view.COLORS["handoff"])
+        self.assertEqual(at(1, 9.5), status_view.COLORS["human"])
+        waiting = status_view.render({"phase": "waiting", "title": "AT START", "current": None, "history": []})
+        self.assertEqual(tuple(waiting[10, 10]), status_view.COLORS["waiting"])
+
+    def test_window_draws_rate_limited_and_turns_off_on_failure(self):
+        cv2 = Mock()
+        window = status_view.StatusWindow(cv2, period_s=60.0)
+        snapshot = Mock(return_value={"phase": "waiting", "current": None, "history": []})
+        window.update(snapshot)
+        window.update(snapshot)  # within period_s: not redrawn, the snapshot not even built
+        window.update(snapshot, force=True)
+        self.assertEqual((cv2.imshow.call_count, snapshot.call_count), (2, 2))
+        cv2.imshow.side_effect = RuntimeError("no display")
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            window.update(snapshot, force=True)
+            window.update(snapshot, force=True)
+        self.assertFalse(window.enabled)
+        self.assertEqual(output.getvalue().count("WARNING"), 1)
+        with patch("cv2.namedWindow", side_effect=RuntimeError("no display")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertIsNone(status_view.StatusWindow.open())
+
+    def test_window_moves_beside_the_camera_window_once_it_settles(self):
+        snapshot = {"phase": "waiting", "current": None, "history": []}
+        cv2 = Mock()
+        # The window manager moves a new camera window during its first draws.
+        cv2.getWindowImageRect.side_effect = [RuntimeError("no window"), (0, 39, 640, 400), (72, 103, 640, 400)] \
+            + [(210, 241, 640, 400)] * 10
+        window = status_view.StatusWindow(cv2, period_s=0.0, beside="camera")
+        for _ in range(8):
+            window.update(snapshot)
+        cv2.moveWindow.assert_called_once_with("DAgger status", 210 + 640 + 20, 201)
+        alone = status_view.StatusWindow(Mock(), period_s=0.0)
+        alone.update(snapshot)
+        alone.update(snapshot)
+        alone.cv2.moveWindow.assert_called_once_with("DAgger status", 0, 0)
+
+    def test_session_status_follows_control_and_keeps_saved_timelines(self):
+        with tempfile.TemporaryDirectory() as root:
+            robot = DaggerFakeRobot()
+            robot.hand = Mock(read_pos=Mock(return_value=np.zeros(13)))
+            robot.hand_writer = Mock(target=None, lock=threading.RLock())
+            pedals = ScriptedPedals([[], ["takeover"], ["takeover"], ["takeover"], [], ["takeover"]])
+            args = dagger_args(root, "--takeover", "kinesthetic", "--dagger-hand-only")
+            session = make_session(root, robot, pedals, dagger.HandOnlyTakeover(args, robot), args=args)
+            session.status = Mock()
+            phases = lambda: session.status_snapshot()["phase"]
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual((phases(), session.status_snapshot()["title"]), ("waiting", "AT START"))
+                session.wait_for_start(robot, FakeCamera())
+                self.assertEqual(phases(), "policy")
+                robot.apply_action(np.zeros(19))  # a Piper row, so the rollout saves as complete
+                session.poll()
+                self.assertEqual((phases(), session.status_snapshot()["title"]),
+                                 ("human", "HAND TAKEOVER (kinesthetic)"))
+                session.poll()
+                self.assertEqual(phases(), "policy")
+                self.assertEqual([s[0] for s in session.status_snapshot()["current"]], ["policy", "human", "policy"])
+                session.pending = ["success"]
+                session.interrupt(args, robot, FakeCamera())
+                snapshot = session.status_snapshot()
+                self.assertEqual((snapshot["phase"], snapshot["episode"]), ("policy", 1))
+                self.assertEqual(snapshot["history"][0]["outcome"], "success")
+                self.assertEqual([s[0] for s in snapshot["history"][0]["spans"]], ["policy", "human", "policy"])
+                session.close()
+            self.assertTrue(session.status.update.called)
+            session.status.close.assert_called_once()
 
 
 class TeleopTakeoverTests(unittest.TestCase):

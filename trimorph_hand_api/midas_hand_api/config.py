@@ -96,6 +96,26 @@ def read_config_yaml(path: Union[str, pathlib.Path]) -> dict:
     return data
 
 
+def calibration_sha256(path: Union[str, pathlib.Path]) -> str:
+    """SHA-256 identifying a hand calibration: the config plus its homing file.
+
+    For a config without ``home_offsets_file`` this is the plain file hash, as
+    before. With one, the homing file's bytes are included, so a rehome changes
+    the hash even though the config file itself is untouched.
+    """
+    import hashlib
+
+    path = pathlib.Path(path).expanduser()
+    config_bytes = path.read_bytes()
+    offsets_file = read_config_yaml(path).get("home_offsets_file")
+    if offsets_file is None:
+        return hashlib.sha256(config_bytes).hexdigest()
+    digest = hashlib.sha256(config_bytes)
+    digest.update(b"\n--- home_offsets_file ---\n")
+    digest.update(pathlib.Path(offsets_file).read_bytes())
+    return digest.hexdigest()
+
+
 def stable_port_name(port: Optional[str]) -> Optional[str]:
     """The /dev/serial/by-id link for a port such as /dev/ttyUSB0, if there is one.
 

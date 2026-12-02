@@ -45,13 +45,22 @@ ENTITY, PROJECT = 'jonathanhliu21-ucla', 'trimi-training'
 VARIANTS = {'camera': ['camera_0'], 'camera_hand': ['camera_0', 'hand_pose_abs'],
             'camera_hand_recent100': ['camera_0', 'hand_pose_abs'],
             'camera_hand_recent80': ['camera_0', 'hand_pose_abs'],
-            'camera_hand_recent60': ['camera_0', 'hand_pose_abs']}
+            'camera_hand_recent60': ['camera_0', 'hand_pose_abs'],
+            'camera_hand_all': ['camera_0', 'hand_pose_abs'],
+            'camera_hand_last150': ['camera_0', 'hand_pose_abs']}
 # Train only on the N most recent (highest-index) training episodes; validation split unchanged.
 RECENT = {'camera_hand_recent100': 100, 'camera_hand_recent80': 80, 'camera_hand_recent60': 60}
+# Train only on the training-split episodes among the N most recent loader episodes (counted
+# before the split); validation split unchanged.
+LAST_EPISODES = {'camera_hand_last150': 150}
 
 
 def train_indices(variant, report):
     train = sorted(report['train_all_indices'])
+    if variant in LAST_EPISODES:
+        n = LAST_EPISODES[variant]
+        assert report['n_episodes'] >= n, f"only {report['n_episodes']} episodes for {variant}"
+        return [i for i in train if i >= report['n_episodes'] - n]
     n = RECENT.get(variant)
     if n is None:
         return train
@@ -81,6 +90,8 @@ MAX_RUNTIME = 86400
 STARTUP_GRACE = 2700
 # Smaller pieces keep the multipart-upload assembly overhead (~1x the object) small.
 DATASET_PARTS = 4
+# --stream-parts: smaller pieces so only ~0.5 GB of local disk is needed at a time.
+STREAM_PARTS = 12
 # Each pod's smoke test writes one ~1.5 GB checkpoint before the staged dataset is removed.
 MIN_FREE_GIB = 3.0
 NAME = re.compile(r'^[A-Za-z0-9_-]+$')
@@ -152,18 +163,21 @@ def dataset_report(dataset):
             'train_all_indices': np.flatnonzero(~val).tolist(), 'seed': seed, 'val_ratio': val_ratio}
 
 
-def build_dataset_parts(dataset, local):
-    """Split the loader's files into DATASET_PARTS tar pieces of similar size."""
+def build_dataset_parts(dataset, local, on_piece=None, count=DATASET_PARTS):
+    """Split the loader's files into DATASET_PARTS tar pieces of similar size.
+
+    With on_piece, each finished piece is handed to it before the next is built and its return
+    value is collected instead of the path (streamed staging: only one piece on disk at a time)."""
     entries = []
     for directory, ext in LOADER_DIRS:
         for name in sorted(os.listdir(dataset / directory)):
             if name.endswith(ext):
                 path = dataset / directory / name
                 entries.append((f'{dataset.name}/{directory}/{name}', path, path.stat().st_size))
-    target = sum(size for _, _, size in entries) / DATASET_PARTS
+    target = sum(size for _, _, size in entries) / count
     groups, current, size = [], [], 0
     for entry in entries:
-        if current and size + entry[2] > target and len(groups) < DATASET_PARTS - 1:
+        if current and size + entry[2] > target and len(groups) < count - 1:
             groups.append(current)
             current, size = [], 0
         current.append(entry)
@@ -177,7 +191,7 @@ def build_dataset_parts(dataset, local):
             for arcname, source, _ in group:
                 archive.add(source, arcname=arcname)
         partial.replace(path)
-        paths.append(path)
+        paths.append(on_piece(path) if on_piece else path)
     return paths
 
 
@@ -208,8 +222,11 @@ def upload(client, path, key, reuse=False):
                 if secret:
                     message = message.replace(secret, '***')
             print(f'Upload attempt {attempt + 1} returned {type(error).__name__}: {message[:600]}', flush=True)
-        if exists(client, key) == size:
-            break
+        try:
+            if exists(client, key) == size:
+                break
+        except Exception as error:  # a dropped connection here should not abort staging
+            print(f'Size check after attempt {attempt + 1} failed: {type(error).__name__}', flush=True)
         time.sleep(30)
     if exists(client, key) != size:
         raise RuntimeError('Staged size mismatch: ' + key)
@@ -306,15 +323,31 @@ def stage(args):
     if report['n_episodes'] != report['file_counts']['syncs']:
         raise RuntimeError('Loader would drop episodes; inspect before training')
 
-    parts = sorted(local.glob('dataset.part*.tar'))
-    if len(parts) != DATASET_PARTS:
-        parts = build_dataset_parts(dataset, local)
-    archives = {path.name: path for path in parts}
+    streamed = []
+    if args.stream_parts:
+        # Low local disk: build, digest, upload and delete one piece at a time.
+        for stale in local.glob('dataset.part*.tar*'):
+            stale.unlink()
+
+        def ship(path):
+            record = {'key': prefix + 'staging/' + path.name, 'size': path.stat().st_size, 'sha256': digest(path)}
+            upload(client, path, record['key'], reuse=True)
+            path.unlink()
+            return record
+        streamed = build_dataset_parts(dataset, local, on_piece=ship, count=STREAM_PARTS)
+        save(local / 'streamed_parts.json', streamed)
+        archives = {}
+    else:
+        parts = sorted(local.glob('dataset.part*.tar'))
+        if len(parts) != DATASET_PARTS:
+            parts = build_dataset_parts(dataset, local)
+        archives = {path.name: path for path in parts}
     archives['source.tar.gz'] = local / 'source.tar.gz'
     print('Source files archived:', build_source_tar(archives['source.tar.gz']), flush=True)
-    print('Dataset pieces:', {n: f'{p.stat().st_size / 1024**3:.2f} GiB' for n, p in archives.items()}, flush=True)
-    artifacts = [{'key': prefix + 'staging/' + name, 'size': path.stat().st_size, 'sha256': digest(path)}
-                 for name, path in archives.items()] + SHARED_ARTIFACTS
+    print('Dataset pieces:', {n: f'{p.stat().st_size / 1024**3:.2f} GiB' for n, p in archives.items()}
+          | {r['key'].rsplit('/', 1)[1]: f"{r['size'] / 1024**3:.2f} GiB (streamed)" for r in streamed}, flush=True)
+    artifacts = streamed + [{'key': prefix + 'staging/' + name, 'size': path.stat().st_size, 'sha256': digest(path)}
+                            for name, path in archives.items()] + SHARED_ARTIFACTS
     manifest = {'campaign': args.campaign, 'dataset': dataset.name, 'dataset_source': str(dataset),
                 'artifacts': artifacts,
                 'credential_sha256': {k: hashlib.sha256(credentials[k].encode()).hexdigest()
@@ -418,7 +451,8 @@ def create_pods(args, credentials, manifest, mcp, deployment, path):
         wandb_id = 't' + os.urandom(4).hex()
         run = f'experiments/{args.campaign}/runs/{variant}'
         selection, pod = None, existing
-        for attempt in range(30):
+        give_up = time.time() + args.placement_minutes * 60
+        while time.time() < give_up:
             if pod:
                 break
             options = stock(mcp)
@@ -432,7 +466,7 @@ def create_pods(args, credentials, manifest, mcp, deployment, path):
                            TRIMI_KEEP_SMOKE_CHECKPOINTS='0', TRIMI_MIN_FREE_GIB=str(MIN_FREE_GIB),
                            TRIMI_WANDB_RUN_ID=wandb_id,
                            TRIMI_TRAIN_EPISODE_INDICES=(json.dumps(train_indices(variant, report), separators=(',', ':'))
-                                                        if variant in RECENT else ''),
+                                                        if variant in RECENT or variant in LAST_EPISODES else ''),
                            TRIMI_BOOTSTRAP=f'/workspace/experiments/{args.campaign}/staging/bootstrap.py',
                            TRIMI_DEADLINE_TIMESTAMP=str(now + MAX_RUNTIME), MAX_RUNTIME_SECONDS=str(MAX_RUNTIME),
                            TRIMI_RUNTIME_FROM_START='1', TRIMI_EXPECTED_GPU_FAMILY='RTX PRO 6000',
@@ -629,6 +663,10 @@ def main():
     parser.add_argument('--delete-old-archive', action='store_true')
     parser.add_argument('--delete-first-campaign-scratch', action='store_true')
     parser.add_argument('--minutes', type=float, default=120)
+    parser.add_argument('--stream-parts', action='store_true',
+                        help='stage: upload and delete each dataset piece as it is built (low local disk)')
+    parser.add_argument('--placement-minutes', type=float, default=30,
+                        help='launch: keep polling stock this long per pod for a full RTX PRO 6000 in the volume DC')
     parser.add_argument('--variants', default='camera,camera_hand', help='comma list of VARIANTS keys to launch')
     args = parser.parse_args()
     if not NAME.match(args.campaign):

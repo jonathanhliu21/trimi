@@ -343,3 +343,21 @@ def test_stable_port_name_for_unknown_port() -> None:
 
     assert stable_port_name(None) is None
     assert stable_port_name("/dev/does-not-exist") is None
+
+
+def test_calibration_hash_changes_on_rehome_but_not_without_offsets_file(tmp_path) -> None:
+    import hashlib
+
+    from midas_hand_api.config import calibration_sha256
+
+    plain = tmp_path / "plain.yaml"
+    HandConfig.xl330_m077().save(plain)
+    assert calibration_sha256(plain) == hashlib.sha256(plain.read_bytes()).hexdigest()
+
+    path = _write_split_config(tmp_path)
+    offsets = tmp_path / "hand.homing.yaml"
+    offsets.write_text("home_offsets:\n  0: 1.0\n  1: 2.0\n")
+    before = calibration_sha256(path)
+    offsets.write_text("home_offsets:\n  0: 1.0\n  1: 2.5\n")
+    assert calibration_sha256(path) != before
+

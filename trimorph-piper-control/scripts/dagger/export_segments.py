@@ -85,15 +85,27 @@ def teleop_hand_labels(raw, metadata):
     from then on. The original stream is kept as leader.csv. Kinesthetic rollouts
     already label with the follower; exported rollouts were relabeled when exported.
     """
-    takeover = metadata["dagger"].get("takeover_ns")
+    dagger = metadata["dagger"]
+    takeover = dagger.get("takeover_ns")
     if ((metadata.get("hand") or {}).get("label_source") != "leader" or takeover is None
             or metadata.get("export_provenance")):
         return
-    switch = int(takeover) + round(hand_ramp_ms(metadata) * 1e6)
+    ramp_ns = round(hand_ramp_ms(metadata) * 1e6)
+    if dagger.get("hand_only"):
+        # --dagger-hand-only toggles the hand: the leader only within each human
+        # interval after its ramp, the follower whenever the policy had the hand.
+        spans = [(int(start) + ramp_ns, int(end)) for start, end in dagger.get("human_intervals") or []]
+    else:
+        spans = [(int(takeover) + ramp_ns, math.inf)]
+
+    def from_leader(row):
+        return any(start <= int(row["monotonic_ns"]) <= end for start, end in spans)
+
     leader = base.read_csv_rows(raw / "leader_hand.csv")
     follower = base.read_csv_rows(raw / "follower.csv")
-    rows = [{key: row[key] for key in HAND_FIELDS} for row in follower if int(row["monotonic_ns"]) < switch]
-    rows += [{key: row[key] for key in HAND_FIELDS} for row in leader if int(row["monotonic_ns"]) >= switch]
+    rows = [{key: row[key] for key in HAND_FIELDS} for row in follower if not from_leader(row)]
+    rows += [{key: row[key] for key in HAND_FIELDS} for row in leader if from_leader(row)]
+    rows.sort(key=lambda row: int(row["monotonic_ns"]))
     if not (raw / "leader.csv").exists():
         shutil.copy2(raw / "leader_hand.csv", raw / "leader.csv")
     write_csv(raw / "leader_hand.csv", rows, HAND_FIELDS)
@@ -109,9 +121,17 @@ def control_labels(camera_ns, dagger):
     handoff  a kinesthetic takeover until "active": the arm is held at the takeover
              joints by a hold that releases over --kinesthetic-ramp-in-s and the hand
              is limp, so neither the policy nor the operator drives the robot.
+
+    A hand-only rollout (dagger.hand_only, --dagger-hand-only) is human within
+    each human interval (the operator had the hand, the policy the arm) and
+    policy elsewhere: its takeover pedal toggles the hand back to the policy.
     """
     labels = np.full(len(camera_ns), "policy", dtype=f"<U{max(map(len, CONTROL_LABELS))}")
     intervals = dagger.get("human_intervals") or []
+    if dagger.get("hand_only"):
+        for start, end in intervals:
+            labels[(camera_ns >= start) & (camera_ns <= end)] = "human"
+        return labels
     active = min((start for start, _ in intervals), default=None)
     takeover = dagger.get("takeover_ns") or active
     if takeover is None:
@@ -251,7 +271,7 @@ def compact_interval(work, episode, metadata, number, interval, out, output_inde
     errors = validate_alignment(sync, times[chosen], hand_ns, pose_ns, tolerance_s)
     dagger = metadata["dagger"]
     record = dict(episode=output_index, rollout=episode.index, interval=number, takeover=dagger.get("takeover"),
-        round=dagger.get("round"), outcome="success", policy_sha256=(dagger.get("policy") or {}).get("sha256"),
+        hand_only=bool(dagger.get("hand_only")), round=dagger.get("round"), outcome="success", policy_sha256=(dagger.get("policy") or {}).get("sha256"),
         interval_ns=[start, end], trim_ms=trim_ms, rows=len(frames), original_frame_range=[int(frames[0]), int(frames[-1])],
         duration_s=float((times[chosen[-1]]-times[chosen[0]])/1e9), max_sync_error_ms=errors)
     record["trimmed"] = True
@@ -330,7 +350,8 @@ def full_rollout(work, episode, metadata, out, output_index, min_rows, tolerance
     record = dict(episode=output_index, rollout=episode.index, trimmed=False, outcome="success",
                   human_intervals=dagger["human_intervals"], rows=count,
                   control_rows={label: int(np.count_nonzero(labels == label)) for label in CONTROL_LABELS},
-                  train_handoff=train_handoff, takeover=dagger.get("takeover"), round=dagger.get("round"),
+                  train_handoff=train_handoff, takeover=dagger.get("takeover"),
+                  hand_only=bool(dagger.get("hand_only")), round=dagger.get("round"),
                   policy_sha256=(dagger.get("policy") or {}).get("sha256"),
                   duration_s=float((camera_ns[-1] - camera_ns[0]) / 1e9), max_sync_error_ms=errors)
     target = base.processed_paths(out, output_index)
