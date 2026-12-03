@@ -1,3 +1,4 @@
+import os
 import time
 from collections import deque
 from pathlib import Path
@@ -50,6 +51,22 @@ class MidasPolicyInference:
             # architecture without reopening the training machine's weight file;
             # load_payload below strictly restores all model/EMA parameters.
             backbone.pretrained = False
+            # Local Torch Hub paths saved during training may belong to another
+            # machine. Prefer an explicit override, then our staged source copy.
+            repo_override = os.environ.get("DINOV3_REPO")
+            if repo_override:
+                backbone.repo = str(Path(repo_override).expanduser().resolve())
+                backbone.source = "local"
+            if backbone.get("source") == "local":
+                repo = Path(backbone.repo).expanduser()
+                if not (repo / "hubconf.py").is_file():
+                    local_repo = Path(__file__).resolve().parents[3] / "data" / "dinov3"
+                    if repo_override or not (local_repo / "hubconf.py").is_file():
+                        raise FileNotFoundError(
+                            f"DINOv3 source missing at {repo}. Set DINOV3_REPO to "
+                            "a DINOv3 checkout containing hubconf.py."
+                        )
+                    backbone.repo = str(local_repo)
         workspace_cls = hydra.utils.get_class(cfg._target_)
         # Standalone inference does not initialize HydraConfig. Some workspaces
         # (notably the shortcut-policy trainer) resolve output_dir during
