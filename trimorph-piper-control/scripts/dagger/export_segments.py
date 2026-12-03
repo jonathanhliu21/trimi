@@ -115,7 +115,8 @@ def control_labels(camera_ns, dagger):
     """Who drove the robot at each camera row: policy, human or handoff.
 
     policy   before the takeover pedal was read.
-    human    from the takeover to the end: control never returns to the policy.
+    human    from the takeover to the end, unless a kinesthetic takeover was handed
+             back with the takeover pedal (dagger.takeovers): see below.
              Teleop includes the hand ramp and clutch-released pauses; kinesthetic
              includes the freeze after the end pedal.
     handoff  a kinesthetic takeover until "active": the arm is held at the takeover
@@ -131,6 +132,23 @@ def control_labels(camera_ns, dagger):
     if dagger.get("hand_only"):
         for start, end in intervals:
             labels[(camera_ns >= start) & (camera_ns <= end)] = "human"
+        return labels
+    takeovers = dagger.get("takeovers") or []
+    if any(resume is not None for _, resume in takeovers):
+        # Kinesthetic takeovers handed back by the takeover pedal: each takeover is
+        # handoff until "active", human within its interval, handoff again over the
+        # freeze before the policy resumes, and policy after; a final takeover that
+        # ran to the end keeps the rule below (human from "active" to the end).
+        kinesthetic = dagger.get("takeover") == "kinesthetic"
+        for start, resume in takeovers:
+            stop = math.inf if resume is None else resume
+            inside = (camera_ns >= start) & (camera_ns < stop)
+            labels[inside] = "handoff" if kinesthetic else "human"
+            within = [(a, b) for a, b in intervals if start <= a < stop]
+            for a, b in within:
+                labels[inside & (camera_ns >= a) & (camera_ns <= b)] = "human"
+            if resume is None and within:
+                labels[camera_ns >= min(a for a, _ in within)] = "human"
         return labels
     active = min((start for start, _ in intervals), default=None)
     takeover = dagger.get("takeover_ns") or active

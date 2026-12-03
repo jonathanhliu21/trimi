@@ -924,6 +924,30 @@ class GravityCompCollectionTests(unittest.TestCase):
         self.assertEqual(hand["joint_signs"]["2"], -1.0)
         self.assertEqual((hand["joint_lower_limits"]["8"], hand["joint_upper_limits"]["8"]), (-0.01, 0.01))
 
+    def test_base_pose_set_before_start_is_saved_in_episode_metadata(self):
+        base = {"set_utc": "2026-12-01T00:00:00Z", "joints_deg": [1., 2., 3., 4., 5., 6.],
+                "position_tolerance_m": .05, "orientation_tolerance_deg": 15.}
+        with tempfile.TemporaryDirectory() as temp_dir, \
+                patch("data_collection.collection.episode._hand_metadata", return_value={}):
+            config = HandOnlyCollectionConfig(
+                dataset_root=Path(temp_dir), hand_config=Path("config/xl330_test_config.yaml"),
+                hand_port="/dev/ttyUSB0", hand_measure_rate_hz=50.0, warmup_time=0.0,
+                episode_time=30.0, use_piper=True, arm_mode=ARM_MODE_GRAVITY_COMP,
+                piper_rate_hz=1000.0, piper_installation_pos="unchanged",
+                piper_payload="unchanged", hand_operating_mode=3)
+            recorder = RecordingManager()
+            first = start_episode(config, recorder)
+            stop_episode(recorder, "keyboard_interrupt")
+            recorder.set_base_pose(base)
+            second = start_episode(config, recorder)
+            base["joints_deg"][0] = 99.  # The episode keeps the base as it was at start.
+            stop_episode(recorder, "keyboard_interrupt")
+            gravity = [json.loads(s.paths.metadata_path.read_text())["piper"]["gravity_comp"]
+                       for s in (first, second)]
+        self.assertIsNone(gravity[0]["base_pose"])
+        self.assertEqual(gravity[1]["base_pose"]["joints_deg"], [1., 2., 3., 4., 5., 6.])
+        self.assertEqual(gravity[1]["base_pose"]["position_tolerance_m"], .05)
+
     def test_episode_without_arm_samples_is_flagged(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             config = HandOnlyCollectionConfig(

@@ -99,6 +99,15 @@ DAGGER_GRAVITY_FORCE = True
 # data_trimorph_unscrew_cap_0 (Vicon poses, one start group), median flange
 # (229, -249, 130) mm, mean Euler xyz (163, -1, 84) deg; starts spread ~20 mm / ~6 deg.
 PIPER_START_JOINTS_DEG = {
+    # data_trimorph_multiobject_new2: equal-weight first synchronized starts of
+    # 199 episodes (000000..000199, no 000048). Mean XYZ mm
+    # (269.948015, -46.994749, 192.312618); SO(3) mean Euler xyz deg
+    # (95.969764, -2.722774, 81.386926). Bounded SDK MDH IK seeded from
+    # mean measured joints. Then shifted -30 mm along Piper base Z, orientation
+    # fixed: target XYZ mm (269.948015, -46.994749, 162.312618).
+    # Joint/wrist/Jacobian margins pass (sigma=0.080203).
+    # Original mean: scripts/dataset/analyze_multiobject_new2_start.py.
+    "home_multiobject_new2": (-10.638335, 97.231147, -23.065146, -2.573525, -63.221450, 93.657611),
     # data_trimorph_multiobject_new: equal-weight first synchronized starts of
     # 200 episodes (000000..000200, no 000064). Mean XYZ mm
     # (140.085599, -3.505010, 225.264334); SO(3) mean Euler xyz deg
@@ -210,6 +219,13 @@ PIPER_START_JOINTS_DEG = {
 }
 # Median first processed_encoder_t row (motors 0..12, leader radians) of the same episodes.
 HAND_START_POSITIONS_RAD = {
+    # Same 199 first synchronized starts, motors 0..12 in current calibrated
+    # radians. All saved offsets/signs match xl330_test_config.yaml + homing
+    # sidecar. Motors 4/7 means +0.316586/+0.090805 clipped to -0.01 rad.
+    # Calibration SHA256 and full statistics: output/multiobject_new2_start_analysis/statistics.json.
+    "home_multiobject_new2": (-0.110747, 0.184258, 2.207213, -1.517663, -0.010000,
+                              -0.362490, -0.307031, -0.010000, -0.351521, -0.077656,
+                              -0.091214, -0.303297, -0.418257),
     # Same 200 starts, motors 1..12 converted from each saved calibration into
     # current xl330_test_config.yaml + homing sidecar. Motor 7 mean +0.258146
     # clipped to -0.01 rad. Motor 0 uses only the latest calibration epoch
@@ -404,6 +420,8 @@ class HandOnlyCollectionConfig(HandRuntimeConfig):
     define_start: bool = False
     kinesthetic_start_position_tolerance_m: float = 0.10
     kinesthetic_start_orientation_tolerance_deg: float = 45.0
+    base_position_tolerance_m: float = 0.05
+    base_orientation_tolerance_deg: float = 15.0
     grav_comp_disable_j6: bool = False
     grav_comp_passive_j6: bool = False
     grav_comp_passive_j5_j6: bool = False

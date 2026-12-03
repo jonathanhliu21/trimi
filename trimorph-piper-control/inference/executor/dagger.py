@@ -33,7 +33,9 @@ Pedals (--pedal-keys TAKEOVER SUCCESS FAILURE, default a b c; find yours with
 python -m scripts.piper_api.foot_pedal):
   takeover  at the start pose: start a rollout. During the policy: take over
             (with --dagger-hand-only: toggle the hand between operator and policy).
-            During a teleop takeover: held = the arm follows the Quest.
+            During a kinesthetic takeover: freeze the arm, restore hand torque and
+            give both back to the policy in the same rollout (it can be taken
+            over again). During a teleop takeover: held = the arm follows the Quest.
   success   end the rollout as a success.
   failure   end the rollout as a failure; held --discard-hold-s: discard it.
 """
@@ -66,6 +68,7 @@ ROLES = ("takeover", "success", "failure")
 DEFAULT_PEDAL_KEYS = ("a", "b", "c")
 TAKEOVER_MODES = ("teleop", "kinesthetic")
 OUTCOMES = ("success", "failure")  # saved with status "complete"; "discard" deletes the episode
+RESUME = "resume"  # a kinesthetic takeover ended by the takeover pedal: the policy continues the rollout
 EULER_FIELDS = ("x", "y", "z", "roll", "pitch", "yaw")
 HAND_FIELDS = tuple(f"pos_{i}" for i in range(13))
 TARGET_FIELDS = tuple(f"target_{i}" for i in range(13))
@@ -389,7 +392,9 @@ class Episode:
     events: list = field(default_factory=list)
     intervals: list = field(default_factory=list)  # closed [start_ns, end_ns] human-controlled intervals
     open_interval: int | None = None
-    takeover_ns: int | None = None
+    takeover_ns: int | None = None  # the first takeover
+    # Full takeovers [takeover_ns, resume_ns]; resume_ns is None for one that ran to the end of the rollout.
+    takeovers: list = field(default_factory=list)
     human_at_end: bool = False  # --dagger-hand-only: the operator still had the hand when the rollout ended
     teleop_commands: list = field(default_factory=list)
     tables: dict = field(default_factory=dict)  # file name -> (fields, rows)
@@ -489,6 +494,9 @@ class DaggerSession:
             self.begin_episode()
         if "takeover" in roles:
             outcome, reason = self.take_over(), "pedal"
+            if outcome == RESUME:
+                self.resume_policy()
+                return  # back to the policy loop: same rollout, from the current pose
         else:
             outcome, reason = self.end_without_takeover(roles)
         self.finish_episode(outcome, reason)
@@ -536,7 +544,8 @@ class DaggerSession:
         """Who controlled the robot over [episode start, end_ns], labeled as the export labels frames."""
         return status_view.control_spans(episode.start_ns, end_ns, takeover_ns=episode.takeover_ns,
                                          intervals=episode.intervals, open_interval=episode.open_interval,
-                                         kind=self.takeover.kind, hand_only=self.hand_only)
+                                         kind=self.takeover.kind, hand_only=self.hand_only,
+                                         takeovers=episode.takeovers)
 
     def status_snapshot(self):
         """What the status window shows (status_view.render)."""
@@ -570,7 +579,7 @@ class DaggerSession:
                 detail = "Operator: arm + hand  |  clutch " + (
                     "ENGAGED" if episode.open_interval is not None else "released: hold the takeover pedal to move")
             else:
-                detail = "Operator: arm + hand  |  success / failure pedal = end"
+                detail = "Operator: arm + hand  |  takeover pedal = back to the policy  |  success / failure = end"
         snapshot.update(phase=label, title=title, detail=detail, episode=episode.index,
                         elapsed_s=(now - episode.start_ns) / 1e9,
                         current=status_view.relative_spans(spans, episode.start_ns))
@@ -578,16 +587,32 @@ class DaggerSession:
 
     def take_over(self):
         episode = self.episode
-        episode.takeover_ns = time.monotonic_ns()
-        self.counts["takeover"] += 1
+        now = time.monotonic_ns()
+        if episode.takeover_ns is None:  # counted once per rollout, however often it is taken over
+            episode.takeover_ns = now
+            self.counts["takeover"] += 1
+        episode.takeovers.append([now, None])
         self.event("takeover", self.takeover.kind)
+        back = ("Takeover pedal = back to the policy; " if self.takeover.kind == "kinesthetic" else "")
         print(f"Pedal: TAKEOVER ({self.takeover.kind}) in episode {episode.index}; the policy is stopped. "
-              "End with the success or failure pedal.", flush=True)
+              f"{back}End with the success or failure pedal.", flush=True)
         self.update_status(force=True)
         try:
             return self.takeover.run(self)
         finally:
             self.human_interval_end()
+
+    def resume_policy(self):
+        """A kinesthetic takeover ended by the takeover pedal: the arm holds position, the hand has torque
+        again, and the policy loop continues the same rollout from the current pose."""
+        self.takeover.resume_hand()
+        self.robot.policy_hand_target = None  # --hand-state command: restart from the measured hand
+        episode = self.episode
+        episode.takeovers[-1][1] = time.monotonic_ns()
+        self.event("policy_resume", "arm+hand")
+        print(f"Pedal: the policy has the arm and hand again in episode {episode.index}. "
+              "Takeover pedal = take over again; success or failure pedal = end.", flush=True)
+        self.update_status(force=True)
 
     def take_over_hand(self):
         """--dagger-hand-only takeover pedal: the operator gets the hand, the policy keeps the arm."""
@@ -755,9 +780,14 @@ class DaggerSession:
             elif end_ns > cursor or not segments:
                 segments.append({"source": "policy", "start_ns": cursor, "end_ns": end_ns})
         else:
-            segments = [{"source": "policy", "start_ns": episode.start_ns, "end_ns": episode.takeover_ns or end_ns}]
-            if episode.takeover_ns:
-                segments.append({"source": "human", "start_ns": episode.takeover_ns, "end_ns": end_ns})
+            # One policy/human pair per takeover; a takeover handed back by the pedal resumes the policy.
+            segments, cursor = [], episode.start_ns
+            for start, resume in episode.takeovers:
+                segments.append({"source": "policy", "start_ns": cursor, "end_ns": start})
+                cursor = end_ns if resume is None else resume
+                segments.append({"source": "human", "start_ns": start, "end_ns": cursor})
+            if cursor < end_ns or not segments:
+                segments.append({"source": "policy", "start_ns": cursor, "end_ns": end_ns})
         metadata = {
             "status": status,
             "stop_reason": f"{outcome} ({reason})" if reason else outcome,
@@ -795,6 +825,8 @@ class DaggerSession:
                 "hz": args.hz,
                 "start": episode.start_record,
                 "takeover_ns": episode.takeover_ns,
+                # [takeover_ns, resume_ns]: resume_ns is when the policy got the arm and hand back (null: never).
+                "takeovers": episode.takeovers,
                 "segments": segments,
                 "human_intervals": episode.intervals,
                 "takeover_settings": self.takeover.describe(),
@@ -1357,6 +1389,17 @@ class KinestheticTakeover:
             self.robot.joint_control.q = None
         self.robot.commanded_pose = None
 
+    def resume_hand(self):
+        """After a takeover handed back to the policy: a limp hand regains torque at its measured pose."""
+        if self.args.kinesthetic_hand != "limp":
+            return
+        robot, writer = self.robot, self.robot.hand_writer
+        with writer.lock:
+            measured = np.asarray(robot.hand.read_pos(), dtype=float)
+            robot.hand.set_positions(measured, clip=True)
+            robot.hand.enable_torque()
+            writer.submit(measured)
+
     def run(self, session):
         args, robot, hw = self.args, self.robot, self.hw
         control = self.plan.gc.control
@@ -1481,12 +1524,17 @@ class KinestheticTakeover:
                     abort = "Ctrl-C"
                     controller.freeze(abort)
                 if outcome is None and abort is None:
-                    outcome = end.update(session.pedals.poll())
+                    pressed = session.pedals.poll()
+                    if "takeover" in pressed and not end.pending:
+                        outcome = RESUME  # freeze as for an end pedal, then hand back to the policy
+                    else:
+                        outcome = end.update(pressed)
                 if (outcome is not None or end.pending or abort is not None) and not frozen:
                     frozen = True
                     session.human_interval_end()
                     if state in (state_enum.RAMP_IN, state_enum.ACTIVE):
-                        controller.freeze("episode end" if abort is None else abort)
+                        controller.freeze(abort if abort is not None
+                                          else "policy resume" if outcome == RESUME else "episode end")
                     session.event("freeze", controller.freeze_reason or "")
                 if not frozen and state in (state_enum.BRAKE, state_enum.FREEZE_HOLD):
                     # The controller froze itself (runaway): end the episode as a failure.
@@ -1494,7 +1542,7 @@ class KinestheticTakeover:
                     session.human_interval_end()
                     session.event("freeze", controller.freeze_reason or "")
                     print(f"Gravity compensation froze: {controller.freeze_reason}; ending the episode.", flush=True)
-                    outcome = outcome or "failure"
+                    outcome = "failure" if outcome in (None, RESUME) else outcome
                 if controller.state is state_enum.FREEZE_HOLD:
                     hold_since = hold_since or now
                     if (outcome is not None or abort is not None) and now - hold_since >= self.plan.config.hold_ramp_s:
@@ -1546,7 +1594,8 @@ def add_arguments(parser):
     group = parser.add_argument_group("HG-DAgger (--dagger)")
     group.add_argument("--dagger", type=Path, metavar="DATASET_ROOT",
                        help="Record each rollout to DATASET_ROOT/raw/episode_N; the takeover pedal hands the "
-                            "rest of the episode to the operator (inference/executor/dagger.py)")
+                            "robot to the operator (kinesthetic: pressed again, back to the policy in the same "
+                            "rollout; inference/executor/dagger.py)")
     group.add_argument("--takeover", choices=TAKEOVER_MODES,
                        help="With --dagger: defaults to kinesthetic (gravity comp); teleop needs leader/Quest options")
     group.add_argument("--dagger-hand-only", action="store_true",

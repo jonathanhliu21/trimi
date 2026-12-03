@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import glob
 import hashlib
 import threading
@@ -196,6 +197,8 @@ class EpisodeBuffer:
         self.mocap_rows: list[dict[str, object]] = []
         # Routine pedal holds (torque on) and releases, in hand-worker order.
         self.hand_routine_events: list[dict[str, object]] = []
+        # Base arm pose set with 's' in the tracking monitor, as active at start.
+        self.base_pose: dict[str, Any] | None = None
         self.video_done = threading.Event()
         self.grav_comp_calib_sha256_at_start = (
             _sha256_or_none(getattr(config, "grav_comp_calib", None))
@@ -375,6 +378,7 @@ class EpisodeBuffer:
                 "start_reference": "piper_base flange pose from recorded start joints (SDK MDH FK)",
                 "start_position_tolerance_m": getattr(self.config, "kinesthetic_start_position_tolerance_m", 0.10),
                 "start_orientation_tolerance_deg": getattr(self.config, "kinesthetic_start_orientation_tolerance_deg", 45.0),
+                "base_pose": self.base_pose,
                 "arm_health": health,
             }
         kinesthetic_hand = getattr(self.config, "arm_mode", None) == ARM_MODE_GRAVITY_COMP
@@ -582,6 +586,16 @@ class RecordingManager:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._current: EpisodeBuffer | None = None
+        self._base_pose: dict[str, Any] | None = None
+
+    def set_base_pose(self, pose: dict[str, Any] | None) -> None:
+        """Base pose copied into every episode started after this call."""
+        with self._lock:
+            self._base_pose = copy.deepcopy(pose)
+
+    def base_pose(self) -> dict[str, Any] | None:
+        with self._lock:
+            return copy.deepcopy(self._base_pose)
 
     def current(self) -> EpisodeBuffer | None:
         with self._lock:
@@ -594,6 +608,7 @@ class RecordingManager:
         with self._lock:
             if self._current is not None:
                 raise RuntimeError("Recording is already active")
+            session.base_pose = copy.deepcopy(self._base_pose)
             self._current = session
 
     def stop(self, reason: str) -> EpisodeBuffer | None:

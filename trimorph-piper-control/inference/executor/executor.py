@@ -75,7 +75,7 @@ HAND_JOINT_ACTION_SCALES: dict[int, float | None] = {
     4: None,  # Index
     5: None,
     6: None,
-    7: None,#1.3,  # Middle
+    7: 1.25 ,#1.3,  # Middle
     8: None,
     9: None,
     10: None,  # Ring

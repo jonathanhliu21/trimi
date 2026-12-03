@@ -47,12 +47,29 @@ VARIANTS = {'camera': ['camera_0'], 'camera_hand': ['camera_0', 'hand_pose_abs']
             'camera_hand_recent80': ['camera_0', 'hand_pose_abs'],
             'camera_hand_recent60': ['camera_0', 'hand_pose_abs'],
             'camera_hand_all': ['camera_0', 'hand_pose_abs'],
-            'camera_hand_last150': ['camera_0', 'hand_pose_abs']}
+            'camera_hand_last150': ['camera_0', 'hand_pose_abs'],
+            'camera_hand_all_fast': ['camera_0', 'hand_pose_abs'],
+            'camera_hand_all_fast_bs512': ['camera_0', 'hand_pose_abs']}
 # Train only on the N most recent (highest-index) training episodes; validation split unchanged.
 RECENT = {'camera_hand_recent100': 100, 'camera_hand_recent80': 80, 'camera_hand_recent60': 60}
 # Train only on the training-split episodes among the N most recent loader episodes (counted
 # before the split); validation split unchanged.
 LAST_EPISODES = {'camera_hand_last150': 150}
+# Opt-in loader speedups: bit-identical samples (MidasImageDataset fast_loader), more workers,
+# workers kept across epochs. Only the random stream (one fewer RNG draw per epoch) changes.
+FAST_LOADER = ['++tasks.dataset.fast_loader=true', 'dataloader.num_workers=12',
+               'dataloader.persistent_workers=true', 'val_dataloader.num_workers=6',
+               'val_dataloader.persistent_workers=true']
+# Per-variant Hydra overrides (empty: the standard command) and checkpoint retention.
+EXTRA_OVERRIDES = {
+    # Keep the 4 most recent periodic checkpoints (names without '=' so S3 can delete them).
+    'camera_hand_all': ['checkpoint.topk.monitor_key=epoch', 'checkpoint.topk.mode=max',
+                        "checkpoint.topk.format_str='epoch_{epoch:04d}.ckpt'"],
+    'camera_hand_all_fast': FAST_LOADER,
+    # prefetch_factor=1 keeps the in-flight batch memory in /dev/shm near the 256 setting.
+    'camera_hand_all_fast_bs512': FAST_LOADER + ['dataloader.batch_size=512', '+dataloader.prefetch_factor=1'],
+}
+CHECKPOINT_TOPK = {'camera_hand_all': 4}
 
 
 def train_indices(variant, report):
@@ -462,7 +479,8 @@ def create_pods(args, credentials, manifest, mcp, deployment, path):
                 env = {k: credentials[k] for k in ('WANDB_API_KEY', 'RUNPOD_SHUTDOWN_KEY')}
                 env.update(TRIMI_CAMPAIGN=args.campaign, TRIMI_DATASET_NAME=manifest['dataset'],
                            TRIMI_OBSERVATION_MODE=('camera_hand' if 'hand_pose_abs' in VARIANTS[variant] else 'camera'), TRIMI_VARIANT=variant,
-                           TRIMI_MAX_TRAIN_EPISODES='null', TRIMI_CHECKPOINT_TOPK='0',
+                           TRIMI_MAX_TRAIN_EPISODES='null', TRIMI_CHECKPOINT_TOPK=str(CHECKPOINT_TOPK.get(variant, 0)),
+                           TRIMI_EXTRA_OVERRIDES=json.dumps(EXTRA_OVERRIDES.get(variant, [])),
                            TRIMI_KEEP_SMOKE_CHECKPOINTS='0', TRIMI_MIN_FREE_GIB=str(MIN_FREE_GIB),
                            TRIMI_WANDB_RUN_ID=wandb_id,
                            TRIMI_TRAIN_EPISODE_INDICES=(json.dumps(train_indices(variant, report), separators=(',', ':'))
@@ -544,7 +562,12 @@ def differences(a, b, path=''):
 
 # Fields that legitimately differ between the two runs.
 PER_RUN = {'logging.name', 'logging.id', 'multi_run.run_dir', 'multi_run.wandb_name_base',
-           'tasks.env_runner.output_dir', 'tasks.dataset.train_episode_indices'}
+           'tasks.env_runner.output_dir', 'tasks.dataset.train_episode_indices',
+           # Intended per-variant differences (EXTRA_OVERRIDES / CHECKPOINT_TOPK).
+           'tasks.dataset.fast_loader', 'dataloader.batch_size', 'dataloader.num_workers',
+           'dataloader.persistent_workers', 'dataloader.prefetch_factor', 'val_dataloader.num_workers',
+           'val_dataloader.persistent_workers', 'checkpoint.topk.k', 'checkpoint.topk.monitor_key',
+           'checkpoint.topk.mode', 'checkpoint.topk.format_str'}
 
 
 def verify(args):

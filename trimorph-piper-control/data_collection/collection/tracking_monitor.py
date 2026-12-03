@@ -2,7 +2,13 @@
 
 With show_arm, an ARM box shows the gravity-comp arm feedback. With a saved
 task start, START turns green when the flange is within 10 cm and 45 degrees
-of that start; feedback health is shown as secondary text.
+of that start; feedback health is shown as secondary text. Without a saved
+start, pressing 's' in the window stores the current measured arm pose as the
+BASE; until recording starts, BASE turns green within the same tolerances.
+While recording, the BASE check is off and 's' is ignored. Each base is
+appended to base_log_path (JSON lines) and handed to the recorder, which copies
+the active base into every later episode's metadata. On start, the last valid
+line of an existing base_log_path is loaded as the base.
 
 Each stream is drawn relative to its pose when the view started (or was last
 re-centered), so both start at the origin. Displacements are shown in the
@@ -16,6 +22,7 @@ from __future__ import annotations
 import json
 import math
 import time
+from datetime import datetime, timezone
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,6 +55,11 @@ VICON_COLOR = (255, 200, 0)
 ARM_COLOR = (200, 120, 255)
 CURRENT_ARM_COLOR = (0, 190, 255)
 START_ARM_COLOR = (255, 210, 80)
+NEUTRAL_COLOR = (90, 90, 90)
+BASE_POSITION_TOLERANCE_M = .05
+BASE_ORIENTATION_TOLERANCE_DEG = 15.
+# In the dataset root: one JSON line per 's' press; the last line is the latest base.
+BASE_POSE_LOG_NAME = "base_poses.jsonl"
 AXIS_COLORS = ((60, 60, 230), (60, 200, 60), (230, 120, 40))
 
 
@@ -260,9 +272,12 @@ class TrackingMonitor:
         definition_mode: bool = False,
         start_position_tolerance_m: float = .10,
         start_orientation_tolerance_deg: float = 45.,
+        base_position_tolerance_m: float = BASE_POSITION_TOLERANCE_M,
+        base_orientation_tolerance_deg: float = BASE_ORIENTATION_TOLERANCE_DEG,
         passive_j6: bool = False,
         passive_j5_j6: bool = False,
         recorder=None,
+        base_log_path: Path | None = None,
         calibration: dict | None = None,
         gravity_vector=None,
         window_name: str = TRACKING_WINDOW_NAME,
@@ -287,6 +302,13 @@ class TrackingMonitor:
                 raise ValueError("Start geometry needs six finite joint angles in degrees")
         elif start_joints_deg is not None and not self.definition_mode:
             raise ValueError("Explicit start joints require a start_name task label")
+        # Without a saved start, 's' stores a BASE pose for this run only.
+        self.base_enabled = show_arm and not self.definition_mode and self.start_name is None
+        self.base_joints_deg = None
+        self.base_position_tolerance_m = base_position_tolerance_m
+        self.base_orientation_tolerance_deg = base_orientation_tolerance_deg
+        self.base_log_path = None if base_log_path is None else Path(base_log_path)
+        self.base_set_utc = None
         self.passive_j6 = passive_j6
         self.passive_j5_j6 = passive_j5_j6
         self.quest_frame, self.vicon_frame = display_frames(calibration)
@@ -304,8 +326,129 @@ class TrackingMonitor:
         self._arm_fit_pending = True
         self._arm_fit_has_current = False
         self._drag: tuple[int, int, int, float, float, float] | None = None
+        if self.base_enabled:
+            self.load_saved_base()
         self.cv2.namedWindow(window_name)
         self.cv2.setMouseCallback(window_name, self._on_mouse)
+
+    def _has_banner(self) -> bool:
+        return self.start_name is not None or self.definition_mode or self.base_enabled
+
+    def _recording(self) -> bool:
+        return self.recorder is not None and self.recorder.current() is not None
+
+    def handle_key(self, key: int) -> None:
+        """Keys pressed in any OpenCV window; 's' stores the base pose."""
+        if key in (ord("s"), ord("S")):
+            self.capture_base()
+
+    def capture_base(self, now_ns: int | None = None) -> bool:
+        """Store the fresh measured arm pose as BASE; never commands motion."""
+        from .arm_geometry import piper_frames
+
+        if not self.base_enabled:
+            print("[tracking_monitor] 's' ignored: this run guides to a saved start", flush=True)
+            return False
+        if self._recording():
+            print("[tracking_monitor] 's' ignored while recording", flush=True)
+            return False
+        now_ns = time.monotonic_ns() if now_ns is None else now_ns
+        health = self.shared.latest_arm_health()
+        problem = None
+        if health is None:
+            problem = "no arm feedback"
+        elif abs(now_ns - health.monotonic_ns) / 1e9 > SIGNAL_TIMEOUT_S:
+            problem = "stale arm feedback"
+        elif health.joints is None:
+            problem = "no measured joints"
+        else:
+            joints = np.asarray(health.joints, dtype=float)
+            if joints.shape != (6,) or not np.isfinite(joints).all():
+                problem = "invalid measured joints"
+        if problem is not None:
+            print(f"[tracking_monitor] base NOT set: {problem}", flush=True)
+            return False
+        frames = piper_frames(joints)
+        record = {
+            "set_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "set_monotonic_ns": int(health.monotonic_ns),
+            "source": "tracking monitor 's' key; measured joints from gravity-comp feedback",
+            "joints_rad": joints.tolist(),
+            "joints_deg": np.degrees(joints).tolist(),
+            "flange_position_m": frames[-1][:3, 3].tolist(),
+            "flange_rotation_matrix": frames[-1][:3, :3].tolist(),
+            "flange_frame": "piper_base, SDK MDH FK, no tool offset",
+            "position_tolerance_m": float(self.base_position_tolerance_m),
+            "orientation_tolerance_deg": float(self.base_orientation_tolerance_deg),
+        }
+        # Save before showing it, so a base on screen is always a base on disk.
+        if self.base_log_path is not None:
+            try:
+                self.base_log_path.parent.mkdir(parents=True, exist_ok=True)
+                with self.base_log_path.open("a") as log:
+                    log.write(json.dumps(record) + "\n")
+            except OSError as exc:
+                print(f"[tracking_monitor] base NOT set: cannot save to {self.base_log_path}: {exc}",
+                      flush=True)
+                return False
+        self._apply_base(record, joints, frames)
+        flange_mm = frames[-1][:3, 3] * 1000
+        print("[tracking_monitor] base set: joints deg "
+              f"{np.array2string(self.base_joints_deg, precision=3, separator=', ')}; "
+              f"flange mm {np.array2string(flange_mm, precision=1, separator=', ')}"
+              + (f"; saved to {self.base_log_path}" if self.base_log_path is not None else ""),
+              flush=True)
+        return True
+
+    def _apply_base(self, record, joints, frames) -> None:
+        if self.recorder is not None and hasattr(self.recorder, "set_base_pose"):
+            self.recorder.set_base_pose(record)
+        self.base_joints_deg = np.degrees(joints)
+        self.base_set_utc = record.get("set_utc")
+        self.start_frames = frames
+        self._arm_fit_pending = True
+
+    def load_saved_base(self) -> bool:
+        """Use the last valid base in base_log_path; the file is only read here."""
+        from .arm_geometry import piper_frames
+
+        path = self.base_log_path
+        if path is None or not path.exists():
+            return False
+        try:
+            lines = path.read_text().splitlines()
+        except OSError as exc:
+            print(f"[tracking_monitor] cannot read saved base {path}: {exc}", flush=True)
+            return False
+        for number in range(len(lines), 0, -1):
+            line = lines[number - 1].strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+                joints = np.asarray(record["joints_rad"], dtype=float)
+                if joints.shape != (6,) or not np.isfinite(joints).all():
+                    raise ValueError("joints_rad must be six finite angles")
+                frames = piper_frames(joints)
+            except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                print(f"[tracking_monitor] skipping invalid base on line {number} of {path}: {exc}",
+                      flush=True)
+                continue
+            # Episodes record the tolerances this run checks, plus where the base came from.
+            record = {**record,
+                      "joints_deg": np.degrees(joints).tolist(),
+                      "flange_position_m": frames[-1][:3, 3].tolist(),
+                      "flange_rotation_matrix": frames[-1][:3, :3].tolist(),
+                      "position_tolerance_m": float(self.base_position_tolerance_m),
+                      "orientation_tolerance_deg": float(self.base_orientation_tolerance_deg),
+                      "loaded_from": str(path.resolve()), "loaded_line": number}
+            self._apply_base(record, joints, frames)
+            print(f"[tracking_monitor] base loaded from {path} line {number} "
+                  f"(set {record.get('set_utc', 'unknown time')}): joints deg "
+                  f"{np.array2string(self.base_joints_deg, precision=3, separator=', ')}", flush=True)
+            return True
+        print(f"[tracking_monitor] no valid base in {path}; press 's' to set one", flush=True)
+        return False
 
     def _stream(self, name: str) -> _Stream:
         if name not in self.streams:
@@ -361,7 +504,15 @@ class TrackingMonitor:
                 guide_status = StreamStatus(False, "NO TASK START SAVED")
                 statuses.append((_ArmBox(label="DEFINE START"), guide_status))
             elif self.start_name is None:
-                statuses.append((_ArmBox(), health_status))
+                if self.base_joints_deg is not None and not self._recording():
+                    guide_status, start_error = start_guidance(
+                        now_ns, health, "BASE", self.base_position_tolerance_m,
+                        self.base_orientation_tolerance_deg,
+                        start_joints_deg=self.base_joints_deg)
+                    statuses.append((_ArmBox(label="BASE"), StreamStatus(
+                        guide_status.ok, "AT BASE" if guide_status.ok else "NOT AT BASE")))
+                else:
+                    statuses.append((_ArmBox(), health_status))
             else:
                 guide_status, start_error = start_guidance(
                     now_ns, health, self.start_name, self.start_position_tolerance_m,
@@ -413,7 +564,7 @@ class TrackingMonitor:
         if self.show_arm:
             if self.start_frames is not None:
                 self._draw_arm(image, self.start_frames, center, START_ARM_COLOR,
-                               prefix="S", dashed=True)
+                               prefix="B" if self.base_enabled else "S", dashed=True)
             if current is not None:
                 self._draw_arm(image, current, center, CURRENT_ARM_COLOR,
                                prefix="C", dashed=False)
@@ -451,13 +602,46 @@ class TrackingMonitor:
                 health_text += " | Move by hand to the start before recording"
             cv2.putText(image, health_text, (22, 170), cv2.FONT_HERSHEY_SIMPLEX, .45,
                         (225, 225, 225), 1, cv2.LINE_AA)
+        elif self.base_enabled:
+            self._draw_base_banner(image, guide_status, start_error, health_status)
         legend = [f"{stream.label}: {stream.frame.label}" for stream, _ in statuses
                   if isinstance(stream, _Stream)]
         cv2.putText(image, "   ".join(legend), (12, self.height - 34), cv2.FONT_HERSHEY_SIMPLEX,
                     0.45, (200, 200, 200), 1, cv2.LINE_AA)
-        cv2.putText(image, "drag: rotate   right-drag/scroll: zoom   double-click: re-center   grid 10 cm",
+        cv2.putText(image, ("s: set base   " if self.base_enabled else "")
+                    + "drag: rotate   right-drag/scroll: zoom   double-click: re-center   grid 10 cm",
                     (12, self.height - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (150, 150, 150), 1, cv2.LINE_AA)
         return image
+
+    def _draw_base_banner(self, image, guide_status, start_error, health_status):
+        cv2 = self.cv2
+        white, dim = (255, 255, 255), (225, 225, 225)
+        if self._recording():
+            color, label = NEUTRAL_COLOR, "RECORDING - base position check off"
+            detail = None
+        elif self.base_joints_deg is None:
+            color, label = NEUTRAL_COLOR, "NO BASE SET"
+            detail = "Press 's' in this window to save the current arm pose as the base."
+        else:
+            color = OK_COLOR if guide_status.ok else FAIL_COLOR
+            label = "AT BASE" if guide_status.ok else "NOT AT BASE - move by hand to the base"
+            detail = None
+        cv2.rectangle(image, (12, 78), (self.width - 12, 180), color, -1)
+        cv2.putText(image, label, (22, 101), cv2.FONT_HERSHEY_SIMPLEX, .6, white, 2, cv2.LINE_AA)
+        if start_error is not None:
+            cv2.putText(image, f"End effector: {start_error[0] * 100:.1f} cm away  |  "
+                        f"{start_error[1]:.1f} deg rotation", (22, 126),
+                        cv2.FONT_HERSHEY_SIMPLEX, .55, white, 1, cv2.LINE_AA)
+            cv2.putText(image, f"Within {self.base_position_tolerance_m * 100:g} cm AND "
+                        f"{self.base_orientation_tolerance_deg:g} deg total rotation (flange frame)"
+                        "   |   s: re-set base"
+                        + (f"   |   set {self.base_set_utc[:19].replace('T', ' ')} UTC"
+                           if isinstance(self.base_set_utc, str) else ""), (22, 146), cv2.FONT_HERSHEY_SIMPLEX, .4, dim, 1,
+                        cv2.LINE_AA)
+        elif detail is not None:
+            cv2.putText(image, detail, (22, 132), cv2.FONT_HERSHEY_SIMPLEX, .45, dim, 1, cv2.LINE_AA)
+        cv2.putText(image, f"ARM FEEDBACK: {health_status.text}", (22, 170),
+                    cv2.FONT_HERSHEY_SIMPLEX, .45, dim, 1, cv2.LINE_AA)
 
     def _fit_arm_view(self, frames_list):
         """Fit both arm skeletons and flange axes once; mouse edits remain manual."""
@@ -469,7 +653,7 @@ class TrackingMonitor:
         coordinates = projection_coordinates(np.vstack(points) @ self.arm_view_rotation.T,
                                              self.yaw, self.pitch)
         low, high = coordinates.min(axis=0), coordinates.max(axis=0)
-        top = 258 if self.start_name is not None or self.definition_mode else 145
+        top = 258 if self._has_banner() else 145
         left, right, bottom = 50, self.width - 70, self.height - 90
         available = np.maximum((right - left, bottom - top), 40)
         span = np.maximum(high - low, 1e-6)
@@ -526,14 +710,15 @@ class TrackingMonitor:
 
     def _draw_arm_legend(self, image, geometry_status):
         cv2 = self.cv2
-        y = 204 if self.start_name is not None or self.definition_mode else 90
+        y = 204 if self._has_banner() else 90
         cv2.line(image, (22, y - 4), (55, y - 4), CURRENT_ARM_COLOR, 4, cv2.LINE_AA)
         cv2.putText(image, "CURRENT / C: solid", (64, y), cv2.FONT_HERSHEY_SIMPLEX,
                     .46, CURRENT_ARM_COLOR, 1, cv2.LINE_AA)
         if self.start_frames is not None:
             for x in (300, 315, 330):
                 cv2.line(image, (x, y - 4), (x + 9, y - 4), START_ARM_COLOR, 3, cv2.LINE_AA)
-            cv2.putText(image, "START / S: dashed", (350, y), cv2.FONT_HERSHEY_SIMPLEX,
+            cv2.putText(image, "BASE / B: dashed" if self.base_enabled else "START / S: dashed",
+                        (350, y), cv2.FONT_HERSHEY_SIMPLEX,
                         .46, START_ARM_COLOR, 1, cv2.LINE_AA)
         cv2.putText(image, self.arm_view_label + "; flange XYZ shows wrist roll",
                     (22, y + 22), cv2.FONT_HERSHEY_SIMPLEX, .42, (200, 200, 200), 1, cv2.LINE_AA)

@@ -108,6 +108,21 @@ def _per_source_val_mask(
     return val_mask
 
 
+# fast_loader: threadpool_limits(1) stays in effect after a bare call (it restores
+# the old limits only as a context manager), so the default path's per-sample call
+# re-applies the same limit (~0.6 ms each). The pid check gives the main process
+# and every forked DataLoader worker their own single call.
+_THREADPOOL_LIMITED_PID = None
+
+
+def _limit_threadpools_once() -> None:
+    global _THREADPOOL_LIMITED_PID
+    pid = os.getpid()
+    if _THREADPOOL_LIMITED_PID != pid:
+        threadpool_limits(1)
+        _THREADPOOL_LIMITED_PID = pid
+
+
 # Per-step flag in the replay buffer: False where the sync's optional train_mask
 # excludes the row (DAgger exports: a kinesthetic takeover's handoff frames).
 # Windows touching such a row are never sampled.
@@ -309,6 +324,7 @@ class MidasImageDataset(Dataset):
         source_weights=None,
         source_names=None,
         train_episode_indices=None,
+        fast_loader: bool = False,
     ):
         super().__init__()
 
@@ -421,6 +437,10 @@ class MidasImageDataset(Dataset):
         self.sample_weights = _source_window_weights(
             self.window_source, self.n_sources, source_weights, names
         )
+        # Opt-in loader speedups; outputs are bit-identical to the default path.
+        self.fast_loader = bool(fast_loader)
+        if self.fast_loader:
+            self._prepare_fast_loader()
 
         print(
             "[MidasImageDataset] Replay buffer: "
@@ -458,7 +478,31 @@ class MidasImageDataset(Dataset):
             val_set.sampler, self.replay_buffer.episode_ends[:], self.episode_source
         )
         val_set.sample_weights = None
+        if self.fast_loader:
+            val_set._prepare_fast_loader()
         return val_set
+
+    def _prepare_fast_loader(self) -> None:
+        """Cache every window's relative action and sample observations without it.
+
+        The cache is computed with the same sampler windows and absolute_to_relative
+        as __getitem__'s default path, once instead of every epoch.
+        """
+        action_sampler = copy.copy(self.sampler)
+        action_sampler.keys = ["action"]
+        action_sampler.key_first_k = {}
+        action_sampler.replay_buffer = {"action": self.replay_buffer["action"][:]}
+        action_dim = int(self.replay_buffer["action"].shape[-1])
+        cache = np.empty((len(self.sampler), self.horizon, action_dim), dtype=np.float32)
+        for idx in range(len(self.sampler)):
+            abs_action = action_sampler.sample_sequence(idx)["action"].astype(np.float32)
+            if self.num_latency_steps > 0:
+                abs_action = abs_action[self.num_latency_steps :]
+            cache[idx] = absolute_to_relative(abs_action)
+        obs_sampler = copy.copy(self.sampler)
+        obs_sampler.keys = [key for key in self.sampler.keys if key != "action"]
+        self._relative_action_cache = cache
+        self._obs_sampler = obs_sampler
 
     def relative_actions(
         self, max_windows: Optional[int] = None, seed: int = 0
@@ -498,14 +542,20 @@ class MidasImageDataset(Dataset):
         normalizer = LinearNormalizer()
 
         print("[MidasImageDataset] Computing relative action normalization stats...")
-        all_relative = []
-        for idx in range(len(self.sampler)):
-            data = self.sampler.sample_sequence(idx)
-            abs_action = data["action"].astype(np.float32)
-            if self.num_latency_steps > 0:
-                abs_action = abs_action[self.num_latency_steps :]
-            all_relative.append(absolute_to_relative(abs_action))
-        all_relative = np.concatenate(all_relative, axis=0)
+        if self.fast_loader:
+            # Same windows and values as the loop below, already computed.
+            all_relative = self._relative_action_cache.reshape(
+                -1, self._relative_action_cache.shape[-1]
+            )
+        else:
+            all_relative = []
+            for idx in range(len(self.sampler)):
+                data = self.sampler.sample_sequence(idx)
+                abs_action = data["action"].astype(np.float32)
+                if self.num_latency_steps > 0:
+                    abs_action = abs_action[self.num_latency_steps :]
+                all_relative.append(absolute_to_relative(abs_action))
+            all_relative = np.concatenate(all_relative, axis=0)
         normalizer["action"] = SingleFieldLinearNormalizer.create_fit(all_relative)
 
         for key in self.lowdim_keys:
@@ -524,8 +574,12 @@ class MidasImageDataset(Dataset):
         return len(self.sampler)
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
-        threadpool_limits(1)
-        data = self.sampler.sample_sequence(idx)
+        if self.fast_loader:
+            _limit_threadpools_once()
+            data = self._obs_sampler.sample_sequence(idx)
+        else:
+            threadpool_limits(1)
+            data = self.sampler.sample_sequence(idx)
 
         obs_t_slice = slice(self.num_obs_steps)
         obs_dict = {}
@@ -545,11 +599,14 @@ class MidasImageDataset(Dataset):
             obs_dict[key] = lowdim_obs
             del data[key]
 
-        abs_action = data["action"].astype(np.float32)
-        if self.num_latency_steps > 0:
-            print("[MidasImageDataset] hit self.num_latency_steps > 0")
-            abs_action = abs_action[self.num_latency_steps :]
-        action = absolute_to_relative(abs_action)
+        if self.fast_loader:
+            action = self._relative_action_cache[idx].copy()
+        else:
+            abs_action = data["action"].astype(np.float32)
+            if self.num_latency_steps > 0:
+                print("[MidasImageDataset] hit self.num_latency_steps > 0")
+                abs_action = abs_action[self.num_latency_steps :]
+            action = absolute_to_relative(abs_action)
 
         result = {
             "obs": dict_apply(obs_dict, torch.from_numpy),

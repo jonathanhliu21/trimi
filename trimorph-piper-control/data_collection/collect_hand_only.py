@@ -220,6 +220,12 @@ def parse_args() -> argparse.Namespace:
                         help="maximum flange position distance from the recorded start (default: 0.10 m)")
     parser.add_argument("--kinesthetic-start-orientation-tolerance-deg", type=float, default=45.0,
                         help="maximum total flange rotation error from the recorded start (default: 45 degrees)")
+    parser.add_argument("--base-position-tolerance-m", type=float, default=0.05,
+                        help="gravity-comp monitor: flange distance from the 's' base pose that "
+                             "counts as AT BASE (default: 0.05 m)")
+    parser.add_argument("--base-orientation-tolerance-deg", type=float, default=15.0,
+                        help="gravity-comp monitor: total flange rotation from the 's' base pose that "
+                             "counts as AT BASE (default: 15 degrees)")
     parser.add_argument(
         "--use-quest",
         "--quest",
@@ -522,6 +528,11 @@ def parse_args() -> argparse.Namespace:
     if (not math.isfinite(args.kinesthetic_start_orientation_tolerance_deg)
             or not 0 < args.kinesthetic_start_orientation_tolerance_deg <= 180):
         parser.error("--kinesthetic-start-orientation-tolerance-deg must be finite and in (0, 180]")
+    if not math.isfinite(args.base_position_tolerance_m) or args.base_position_tolerance_m <= 0:
+        parser.error("--base-position-tolerance-m must be finite and positive")
+    if (not math.isfinite(args.base_orientation_tolerance_deg)
+            or not 0 < args.base_orientation_tolerance_deg <= 180):
+        parser.error("--base-orientation-tolerance-deg must be finite and in (0, 180]")
     if args.hand_config is None:
         args.hand_config = KINESTHETIC_HAND_CONFIG if gravity_comp else DEFAULT_HAND_CONFIG
     if args.hand_port is None:
@@ -763,6 +774,7 @@ def run_follower_contact_ui(
     camera_window_name: str = TASK_VIEW_WINDOW_NAME,
     on_tick=None,
     poll_windows: bool = False,
+    on_key=None,
 ) -> str:
     """Run the read-only follower contact view until close or shutdown.
 
@@ -807,9 +819,12 @@ def run_follower_contact_ui(
             frame = shared.latest_task_frame() if show_camera else None
             if frame is not None:
                 cv2.imshow(camera_window_name, frame)
-            if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
+            key = cv2.waitKey(1) & 0xFF
+            if key in (ord("q"), 27):
                 exit_reason = "camera_view_closed"
                 shared.shutdown.set()
+            elif key != 0xFF and on_key is not None:
+                on_key(key)
         if shared.shutdown.is_set():
             root.destroy()
             return
@@ -842,6 +857,7 @@ def run_camera_view(
     window_name: str,
     on_tick=None,
     show_camera: bool = True,
+    on_key=None,
 ) -> str:
     """Show camera frames until the duration expires, shutdown, or q/Escape.
 
@@ -859,10 +875,13 @@ def run_camera_view(
             frame = shared.latest_task_frame() if show_camera else None
             if frame is not None:
                 cv2.imshow(window_name, frame)
-            if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
+            key = cv2.waitKey(1) & 0xFF
+            if key in (ord("q"), 27):
                 reason = "camera_view_closed"
                 shared.shutdown.set()
                 break
+            if key != 0xFF and on_key is not None:
+                on_key(key)
             if deadline is not None and time.monotonic() >= deadline:
                 break
             time.sleep(0.005)
@@ -1032,6 +1051,7 @@ def run_hand_only(config: HandOnlyCollectionConfig) -> int:
                                         start_tolerance_deg=config.mocap_ik_start_tolerance_deg)
         if config.show_tracking_monitor:
             from data_collection.collection.tracking_monitor import (
+                BASE_POSE_LOG_NAME,
                 TrackingMonitor,
                 load_monitor_calibration,
             )
@@ -1050,9 +1070,12 @@ def run_hand_only(config: HandOnlyCollectionConfig) -> int:
                 gravity_vector=gravity_vector,
                 start_position_tolerance_m=config.kinesthetic_start_position_tolerance_m,
                 start_orientation_tolerance_deg=config.kinesthetic_start_orientation_tolerance_deg,
+                base_position_tolerance_m=config.base_position_tolerance_m,
+                base_orientation_tolerance_deg=config.base_orientation_tolerance_deg,
                 passive_j6=config.grav_comp_disable_j6 or config.grav_comp_passive_j6,
                 passive_j5_j6=config.grav_comp_passive_j5_j6,
                 recorder=recorder,
+                base_log_path=config.dataset_root / BASE_POSE_LOG_NAME,
                 calibration=load_monitor_calibration(config.monitor_calibration),
             )
         ticks = [
@@ -1070,6 +1093,10 @@ def run_hand_only(config: HandOnlyCollectionConfig) -> int:
             for tick in ticks:
                 tick()
 
+        # 's' in any OpenCV window stores the tracking monitor's base arm pose.
+        key_kwargs = ({"on_key": monitor.handle_key}
+                      if monitor is not None and monitor.base_enabled else {})
+
         duration_s = None
         if config.mode == RETARGET_ONLY_MODE:
             print("Retarget-only mode active. Press Ctrl-C to stop.")
@@ -1086,6 +1113,7 @@ def run_hand_only(config: HandOnlyCollectionConfig) -> int:
                 camera_window_name=config.task_view_window_name,
                 on_tick=on_tick if ticks else None,
                 poll_windows=any(view is not None for view in (monitor, ik_monitor, joint_monitor)),
+                **key_kwargs,
             )
         elif config.add_camera or any(view is not None for view in (monitor, ik_monitor, joint_monitor)):
             reason = run_camera_view(
@@ -1094,6 +1122,7 @@ def run_hand_only(config: HandOnlyCollectionConfig) -> int:
                 window_name=config.task_view_window_name,
                 on_tick=on_tick if ticks else None,
                 show_camera=config.add_camera,
+                **key_kwargs,
             )
         elif ticks:
             while not shared.shutdown.wait(0.005):
@@ -1195,6 +1224,8 @@ def main() -> int:
         define_start=args.define_start,
         kinesthetic_start_position_tolerance_m=args.kinesthetic_start_position_tolerance_m,
         kinesthetic_start_orientation_tolerance_deg=args.kinesthetic_start_orientation_tolerance_deg,
+        base_position_tolerance_m=args.base_position_tolerance_m,
+        base_orientation_tolerance_deg=args.base_orientation_tolerance_deg,
         grav_comp_disable_j6=args.grav_comp_disable_j6,
         grav_comp_passive_j6=args.grav_comp_passive_j6,
         grav_comp_passive_j5_j6=args.grav_comp_passive_j5_j6,

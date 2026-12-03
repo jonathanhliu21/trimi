@@ -235,6 +235,11 @@ raw episode in the collection layout and lets the operator take over:
 - Three pedals (`--pedal-keys`, default `a b c`; find the codes with
   `python -m scripts.piper_api.foot_pedal`):
   - takeover: starts a rollout at the start pose, and takes over during the policy;
+    during a kinesthetic takeover, pressed again, it freezes the arm (as the end
+    pedals do), restores hand torque at the measured pose and hands both back to
+    the policy in the same rollout, which can be taken over again (recorded in
+    `metadata.json` `dagger.takeovers`; the freeze before the policy resumes is
+    labeled `handoff`);
   - success and failure: end the rollout (hold failure 2 s to discard it).
 - After a takeover the operator finishes the episode:
   - **teleop:** the Quest moves the arm, from the pose the policy last commanded, with the

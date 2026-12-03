@@ -472,6 +472,45 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(robot.hand_writer.submit.called, not override)
         self.assertEqual(robot.piper.move_eef.call_count, 2)  # the arm follows the policy either way
 
+    def test_kinesthetic_takeover_pedal_hands_back_to_the_policy_in_the_same_rollout(self):
+        robot = DaggerFakeRobot()
+        pedals = ScriptedPedals()
+        outcomes = iter([dagger.RESUME, "success"])
+
+        def run_takeover(session):
+            session.human_interval_start()
+            time.sleep(0.001)
+            session.human_interval_end()  # the freeze closes the interval before the policy resumes
+            return next(outcomes)
+
+        takeover = SimpleNamespace(kind="kinesthetic", run=Mock(side_effect=run_takeover),
+                                   describe=lambda: {"fake": True}, resume_hand=Mock())
+        session = make_session(self.root, robot, pedals, takeover)
+        with contextlib.redirect_stdout(io.StringIO()):
+            pedals.script = [[], ["takeover"]]
+            session.wait_for_start(robot, FakeCamera())
+            robot.apply_action(np.zeros(19))
+            session.pending = ["takeover"]
+            session.interrupt(session.args, robot, FakeCamera())  # resume: no save, no return to start
+            self.assertIsNotNone(session.episode)
+            self.assertEqual(robot.returns, 0)
+            takeover.resume_hand.assert_called_once()
+            robot.apply_action(np.zeros(19))
+            session.pending = ["takeover"]
+            pedals.script = [[], ["takeover"]]
+            session.interrupt(session.args, robot, FakeCamera())  # taken over again, ended as a success
+            session.close()
+        self.assertEqual(robot.returns, 1)
+        self.assertEqual(session.counts["takeover"], 1)  # one rollout with a takeover
+        meta = self.episode(0)[1]["dagger"]
+        (first, resume), (second, end) = meta["takeovers"]
+        self.assertEqual(meta["takeover_ns"], first)
+        self.assertLess(first, resume)
+        self.assertLessEqual(resume, second)
+        self.assertIsNone(end)
+        self.assertEqual([seg["source"] for seg in meta["segments"]], ["policy", "human", "policy", "human"])
+        self.assertEqual(len(meta["human_intervals"]), 2)
+
     def test_policy_only_rollouts_end_by_pedal_or_timeout_and_held_failure_discards(self):
         held = {}
         robot = DaggerFakeRobot()
@@ -526,6 +565,22 @@ class StatusViewTests(unittest.TestCase):
                          [("policy", 0, 2), ("human", 2, 4), ("policy", 4, 7), ("human", 7, 10)])
         self.assertEqual(status_view.relative_spans([("policy", 1_000_000_000, 3_000_000_000)], 1_000_000_000),
                          [("policy", 0.0, 2.0)])
+
+    def test_resumed_takeover_spans_match_export_labels(self):
+        from scripts.dagger import export_segments
+
+        takeovers, intervals = [[20, 60], [80, None]], [[30, 50], [90, 100]]
+        spans = status_view.control_spans(0, 120, takeover_ns=20, intervals=intervals, takeovers=takeovers)
+        self.assertEqual(spans, [("policy", 0, 20), ("handoff", 20, 30), ("human", 30, 50), ("handoff", 50, 60),
+                                 ("policy", 60, 80), ("handoff", 80, 90), ("human", 90, 120)])
+        camera = np.arange(0, 120, 5) + 2
+        labels = export_segments.control_labels(camera, {"takeover": "kinesthetic", "takeover_ns": 20,
+                                                         "human_intervals": intervals, "takeovers": takeovers})
+        expected = [next(label for label, a, b in spans if a <= t < b) for t in camera]
+        self.assertEqual(labels.tolist(), expected)
+        # Without a resume the original single-takeover rule applies unchanged.
+        self.assertEqual(status_view.control_spans(0, 10, takeover_ns=4, intervals=[[6, 8]], takeovers=[[4, None]]),
+                         [("policy", 0, 4), ("handoff", 4, 6), ("human", 6, 10)])
 
     def test_render_colors_the_current_rollout_and_the_history(self):
         snapshot = {"phase": "human", "title": "HAND TAKEOVER (teleop)", "detail": "d", "episode": 3,

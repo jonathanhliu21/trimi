@@ -197,12 +197,21 @@ print(json.dumps(dict(name=p.name, memory_bytes=p.total_memory, torch=torch.__ve
         common += ['++tasks.dataset.train_episode_indices=' + TRAIN_INDICES]
     if MODE == 'camera_hand':
         common += ['++tasks.shape_meta.obs.hand_pose_abs={shape:[13],type:low_dim}']
+    # Per-variant Hydra overrides (loader settings, batch size, checkpoint retention);
+    # empty for variants that keep the standard command.
+    EXTRA = json.loads(os.environ.get('TRIMI_EXTRA_OVERRIDES', '') or '[]')
+    if not isinstance(EXTRA, list) or not all(isinstance(x, str) for x in EXTRA):
+        raise ValueError('TRIMI_EXTRA_OVERRIDES must be a JSON list of strings')
+    common += EXTRA
+    shm = os.statvfs('/dev/shm')
+    print(f'/dev/shm size: {shm.f_blocks * shm.f_frsize / 1024**3:.1f} GiB; cpu count {os.cpu_count()}', flush=True)
     metadata = dict(campaign=CAMPAIGN, mode=MODE, pod_id=os.environ['RUNPOD_POD_ID'],
                     observations=['camera_0'] + (['hand_pose_abs'] if MODE == 'camera_hand' else []),
-                    epochs=500, batch_size=256, seed=42, checkpoint_directory=str(RUN / 'checkpoints'),
+                    epochs=500, batch_size=next((int(x.split('=', 1)[1]) for x in EXTRA if x.startswith('dataloader.batch_size=')), 256),
+                    seed=42, checkpoint_directory=str(RUN / 'checkpoints'), extra_overrides=EXTRA,
                     max_train_episodes=os.environ.get('TRIMI_MAX_TRAIN_EPISODES', 'null'),
                     train_episode_indices=json.loads(TRAIN_INDICES) if TRAIN_INDICES else 'all',
-                    checkpoint_policy=f'latest plus best {CHECKPOINT_TOPK} by train_loss, every 50 epochs and final',
+                    checkpoint_policy=f'latest plus top {CHECKPOINT_TOPK} by ' + next((x.split('=', 1)[1] for x in EXTRA if x.startswith('checkpoint.topk.monitor_key=')), 'train_loss') + ', every 50 epochs and final',
                     command=common, wandb_project='trimi-training',
                     max_runtime_seconds=float(os.environ.get('MAX_RUNTIME_SECONDS', '86400')))
     (RUN / 'run_metadata.json').write_text(json.dumps(metadata, indent=2) + '\n')

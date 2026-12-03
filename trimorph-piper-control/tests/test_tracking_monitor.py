@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -178,6 +179,155 @@ class ArmBoxTests(unittest.TestCase):
                 if render_time == now:
                     self.assertTrue(any(text.startswith("End effector:") for text in labels))
                     self.assertIn("Ready within 10 cm AND 45 deg total rotation (flange frame)", labels)
+
+
+    def test_s_key_sets_base_checked_only_before_recording(self):
+        import cv2
+
+        class Recorder:
+            session = None
+
+            def current(self):
+                return self.session
+
+        shared, recorder = SharedState(), Recorder()
+        with patch.object(cv2, "namedWindow"), patch.object(cv2, "setMouseCallback"):
+            monitor = TrackingMonitor(shared, show_quest=False, show_vicon=False, show_arm=True,
+                                      recorder=recorder)
+        self.assertTrue(monitor.base_enabled)
+        now = 100 * SECOND
+        base = np.radians(PIPER_START_JOINTS_DEG["kinesthetic"])
+        far = base + np.radians([-15.08, -8.58, 32.84, -25.86, -119.94, -94.71])
+        neutral = (90, 90, 90)
+        with patch("builtins.print"):
+            self.assertFalse(monitor.capture_base(now))  # No feedback yet.
+            image = monitor.render(now)
+            self.assertEqual(tuple(image[82, 30]), neutral)  # "NO BASE SET" banner.
+            shared.set_arm_health(ArmHealth(now, True, "", 200., tuple(base)))
+            with patch("time.monotonic_ns", return_value=now):
+                monitor.handle_key(ord("s"))
+        np.testing.assert_allclose(monitor.base_joints_deg, np.degrees(base))
+        image = monitor.render(now)
+        self.assertEqual(tuple(image[14, 30]), OK_COLOR)
+        self.assertEqual(tuple(image[82, 30]), OK_COLOR)
+        # Defaults: 5 cm and 15 deg. Small hand jitter stays inside; 8 deg per joint does not.
+        self.assertEqual((monitor.base_position_tolerance_m,
+                          monitor.base_orientation_tolerance_deg), (.05, 15.))
+        shared.set_arm_health(ArmHealth(now, True, "", 200., tuple(base + np.radians(.2))))
+        self.assertEqual(tuple(monitor.render(now)[82, 30]), OK_COLOR)
+        shared.set_arm_health(ArmHealth(now, True, "", 200., tuple(base + np.radians(8.))))
+        self.assertEqual(tuple(monitor.render(now)[82, 30]), FAIL_COLOR)
+        shared.set_arm_health(ArmHealth(now, True, "", 200., tuple(far)))
+        image = monitor.render(now)
+        self.assertEqual(tuple(image[14, 30]), FAIL_COLOR)
+        self.assertEqual(tuple(image[82, 30]), FAIL_COLOR)
+        # While recording the base check is off and 's' does not move the base.
+        recorder.session = SimpleNamespace(start_ns=now)
+        with patch.object(cv2, "putText", wraps=cv2.putText) as put_text:
+            image = monitor.render(now)
+        self.assertEqual(tuple(image[82, 30]), neutral)
+        self.assertEqual(tuple(image[14, 30]), OK_COLOR)  # ARM health box instead of BASE.
+        self.assertIn("RECORDING - base position check off",
+                      [call.args[1] for call in put_text.call_args_list])
+        with patch("builtins.print"):
+            self.assertFalse(monitor.capture_base(now))
+        np.testing.assert_allclose(monitor.base_joints_deg, np.degrees(base))
+
+    def test_base_is_saved_to_log_and_copied_into_later_episodes(self):
+        import cv2
+        import json
+        import tempfile
+        from pathlib import Path
+
+        from data_collection.collection.episode import RecordingManager
+
+        shared, recorder = SharedState(), RecordingManager()
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "dataset" / "base_poses.jsonl"
+            with patch.object(cv2, "namedWindow"), patch.object(cv2, "setMouseCallback"):
+                monitor = TrackingMonitor(shared, show_quest=False, show_vicon=False, show_arm=True,
+                                          recorder=recorder, base_log_path=log_path)
+            now = 100 * SECOND
+            first = np.radians(PIPER_START_JOINTS_DEG["kinesthetic"])
+            second = first + np.radians(1.)
+            before = SimpleNamespace(base_pose="unset", mark_stopped=lambda reason: None)
+            recorder.start(before)  # Episode started before any base.
+            recorder.stop("test")
+            self.assertIsNone(before.base_pose)
+            with patch("builtins.print"):
+                for joints in (first, second):
+                    shared.set_arm_health(ArmHealth(now, True, "", 200., tuple(joints)))
+                    self.assertTrue(monitor.capture_base(now))
+            records = [json.loads(line) for line in log_path.read_text().splitlines()]
+            self.assertEqual(len(records), 2)
+            np.testing.assert_allclose(records[0]["joints_deg"], np.degrees(first))
+            np.testing.assert_allclose(records[1]["joints_rad"], second)
+            self.assertEqual((records[1]["position_tolerance_m"],
+                              records[1]["orientation_tolerance_deg"]), (.05, 15.))
+            self.assertEqual(np.shape(records[1]["flange_rotation_matrix"]), (3, 3))
+            episode = SimpleNamespace(base_pose=None)
+            recorder.start(episode)
+            self.assertEqual(episode.base_pose, records[1])
+            # A copy: later edits to the recorder's base do not change the episode.
+            episode.base_pose["joints_deg"][0] = 999.
+            self.assertNotEqual(recorder.base_pose()["joints_deg"][0], 999.)
+
+    def test_restart_loads_last_valid_saved_base(self):
+        import cv2
+        import json
+        import tempfile
+        from pathlib import Path
+
+        from data_collection.collection.episode import RecordingManager
+
+        good = np.radians(PIPER_START_JOINTS_DEG["kinesthetic"])
+        older = good + np.radians(5.)
+
+        def make(log_path, recorder):
+            with patch.object(cv2, "namedWindow"), patch.object(cv2, "setMouseCallback"), \
+                    patch("builtins.print"):
+                return TrackingMonitor(SharedState(), show_quest=False, show_vicon=False,
+                                       show_arm=True, recorder=recorder, base_log_path=log_path)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "base_poses.jsonl"
+            self.assertIsNone(make(log_path, RecordingManager()).base_joints_deg)  # No file yet.
+            lines = [json.dumps({"set_utc": "2026-12-01T10:00:00Z", "joints_rad": older.tolist(),
+                                 "position_tolerance_m": .02}),
+                     json.dumps({"set_utc": "2026-12-01T11:00:00Z", "joints_rad": good.tolist()}),
+                     json.dumps({"joints_rad": [1, 2, 3]}),  # Invalid: skipped.
+                     "{truncated", ""]
+            log_path.write_text("\n".join(lines))
+            recorder = RecordingManager()
+            monitor = make(log_path, recorder)
+            np.testing.assert_allclose(monitor.base_joints_deg, np.degrees(good))
+            self.assertIsNotNone(monitor.start_frames)
+            pose = recorder.base_pose()
+            self.assertEqual(pose["set_utc"], "2026-12-01T11:00:00Z")
+            self.assertEqual(pose["loaded_line"], 2)
+            self.assertEqual((pose["position_tolerance_m"], pose["orientation_tolerance_deg"]),
+                             (.05, 15.))
+            self.assertEqual(log_path.read_text(), "\n".join(lines))  # Loading never writes.
+            # A run guided to a saved start ignores the base file.
+            with patch.object(cv2, "namedWindow"), patch.object(cv2, "setMouseCallback"):
+                guided = TrackingMonitor(SharedState(), show_quest=False, show_vicon=False,
+                                         show_arm=True, start_name="kinesthetic",
+                                         base_log_path=log_path)
+            self.assertIsNone(guided.base_joints_deg)
+
+    def test_s_key_is_ignored_with_a_saved_start(self):
+        import cv2
+
+        shared = SharedState()
+        with patch.object(cv2, "namedWindow"), patch.object(cv2, "setMouseCallback"):
+            monitor = TrackingMonitor(shared, show_quest=False, show_vicon=False, show_arm=True,
+                                      start_name="kinesthetic")
+        self.assertFalse(monitor.base_enabled)
+        now = 100 * SECOND
+        shared.set_arm_health(ArmHealth(now, True, "", 200., (0.,) * 6))
+        with patch("builtins.print"):
+            self.assertFalse(monitor.capture_base(now))
+        self.assertIsNone(monitor.base_joints_deg)
 
 
 class MonitorCliTests(unittest.TestCase):

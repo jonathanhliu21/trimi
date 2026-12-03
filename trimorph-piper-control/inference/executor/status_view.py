@@ -24,6 +24,38 @@ import time
 
 import numpy as np
 
+def resumed_label(t, takeovers, intervals, kind):
+    """export_segments.control_labels for one time in a rollout whose takeovers were handed back."""
+    for start, resume in takeovers:
+        if start <= t and (resume is None or t < resume):
+            break
+    else:
+        return "policy"
+    within = [(a, b) for a, b in intervals if a >= start and (resume is None or a < resume)]
+    if any(a <= t <= b for a, b in within):
+        return "human"
+    if kind != "kinesthetic":
+        return "human"
+    if resume is None and within and t >= min(a for a, _ in within):
+        return "human"  # the final takeover: its freeze after the end pedal stays human
+    return "handoff"  # before "active", or the freeze before the policy resumes
+
+
+def resumed_spans(start_ns, end_ns, takeovers, intervals, kind):
+    cuts = {start_ns, end_ns}
+    for pair in [*takeovers, *intervals]:
+        cuts.update(x for x in pair if x is not None and start_ns < x < end_ns)
+    cuts = sorted(cuts)
+    spans = []
+    for a, b in zip(cuts, cuts[1:]):
+        label = resumed_label((a + b) // 2, takeovers, intervals, kind)
+        if spans and spans[-1][0] == label:
+            spans[-1] = (label, spans[-1][1], b)
+        else:
+            spans.append((label, a, b))
+    return spans
+
+
 # BGR
 COLORS = {"policy": (215, 130, 40), "human": (30, 140, 245), "handoff": (40, 210, 240),
           "waiting": (110, 110, 110), "returning": (150, 110, 120)}
@@ -43,17 +75,20 @@ MIN_AXIS_S = 10.0
 
 
 def control_spans(start_ns, end_ns, *, takeover_ns=None, intervals=(), open_interval=None, kind="kinesthetic",
-                  hand_only=False):
+                  hand_only=False, takeovers=()):
     """[(label, start_ns, end_ns)] covering [start_ns, end_ns], labeled as export_segments.control_labels.
 
     intervals are the closed human intervals; open_interval is the start of one
-    still open, which runs to end_ns.
+    still open, which runs to end_ns. takeovers are full takeovers [start, resume]
+    (resume None: to the end); one handed back to the policy makes control alternate.
     """
     if end_ns <= start_ns:
         return []
     closed = [list(interval) for interval in intervals]
     if open_interval is not None:
         closed.append([open_interval, end_ns])
+    if not hand_only and any(resume is not None for _, resume in takeovers):
+        return resumed_spans(start_ns, end_ns, takeovers, closed, kind)
     if hand_only:
         # The takeover pedal toggles the hand: human within each interval, policy between.
         spans, cursor = [], start_ns
